@@ -73,7 +73,8 @@ production checkout or pass `-Source` from a separate code checkout. This
 avoids changing the code fingerprint of the existing production snapshot:
 
 ```powershell
-.\scripts\transfer.ps1 -Action prepare -Source C:\Projects\hometown-3080 -Store E:\HometownXR-store
+.\scripts\transfer.ps1 -Action prepare -Source C:\Projects\hometown-3080 -Store E:\HometownXR-store `
+  -SnapshotReceipt C:\Private\hometown-snapshot.json
 ```
 
 Stop writers before the check. Preparation reports source inventory and
@@ -86,13 +87,21 @@ command exits with code 1 when preparation is blocked. It does not write a
 snapshot or change store ownership. Recheck immediately before the handoff;
 the report is not a reservation or a deployment approval.
 
+With `-SnapshotReceipt`, successful preparation also writes a small receipt
+containing only the snapshot identity, precision, file count, and SHA-256.
+It never overwrites a file or writes to the source checkout, receiver
+checkout, or store. A blocked prepare creates no receipt. Keep it private
+and separate from any code archive or source-check report.
+
 If the source has uncheckpointed changes, review and export from that source
 into the original store only when authorized. Preview the import into a new
-destination and pass the expected hash from `snapshot.sha256` to both preview
-and apply with `-ExpectedSha256`. If the exact archive is no longer current,
-import stops before publishing a destination. The hash covers the archive,
-including its store, snapshot ID, and precision metadata. Use the maintained
-script for this option; do not overwrite the original USB receiver.
+destination and pass the same `-SnapshotReceipt` to both preview and apply.
+If the store or snapshot changed, or the receipt metadata or hash disagree,
+import stops before publishing a destination. The hash-only
+`-ExpectedSha256` option still accepts `snapshot.sha256` from a ready report
+instead of a receipt. Use the maintained receiver for either option; do not
+overwrite the original USB receiver. Trust only a receipt obtained from the
+source workstation, not one supplied alongside an unknown snapshot.
 
 ## Receive On Another PC
 

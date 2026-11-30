@@ -75,7 +75,8 @@ the isolated GPU validation checkout:
 ```powershell
 $Source = 'C:\Projects\hometown-3080'
 $Store = 'E:\HometownXR-store'
-.\scripts\transfer.ps1 -Action prepare -Source $Source -Store $Store
+$SnapshotReceipt = 'C:\Private\hometown-snapshot.json'
+.\scripts\transfer.ps1 -Action prepare -Source $Source -Store $Store -SnapshotReceipt $SnapshotReceipt
 ```
 
 This checks portable source files and SQLite, then verifies the current
@@ -83,18 +84,26 @@ archive against the source's recorded store and snapshot. It never exports,
 restores, or takes ownership. If the original drive is disconnected, the
 report can show a healthy source with `ready: false` (exit code 1). Reconnect
 the original store; do not initialize a replacement at the same path.
+The optional receipt is written only when `ready: true`. Choose a new file in
+an existing private directory outside the project checkouts and store.
 
-When ready, use the verified `snapshot.sha256` from that report on the 5090.
-Use the maintained script in a separate code checkout if the original
-USB-shipped receiver predates the hash option:
+When ready to move, use the trusted snapshot receipt on the 5090. Use the
+maintained script in a separate code checkout if the USB receiver predates
+`-SnapshotReceipt`:
 
 ```powershell
 $Store = 'E:\HometownXR-store' # Original drive on the 5090
 $Destination = 'C:\Projects\hometown-5090-resume' # New directory
-$Hash = '<verified snapshot.sha256>'
-.\scripts\transfer.ps1 -Action import -Store $Store -Destination $Destination -ExpectedSha256 $Hash
-# After confirming the preview and approving the restore, repeat with -Apply.
+$SnapshotReceipt = 'C:\Private\hometown-snapshot.json'
+.\scripts\transfer.ps1 -Action import -Store $Store -Destination $Destination -SnapshotReceipt $SnapshotReceipt
+# After confirming the preview and approving the restore, repeat with the same receipt and -Apply.
 ```
+
+The receipt pins the store, snapshot, precision, file count, and snapshot
+archive SHA-256. An older handoff can still use `-ExpectedSha256` with
+`snapshot.sha256` instead. Keep a combined code-only update and its ZIP hash
+separate from the private data receipt; one code archive can include multiple
+merged updates, but it is not a research snapshot.
 
 Adjust `$Store` for the original drive's letter on the 5090. Keep its existing
 validated runtime at `430a82aa`; data restore and code review do not approve
