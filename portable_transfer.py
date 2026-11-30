@@ -29,6 +29,10 @@ OWNER = "data/.folder-owner.local.json"
 MAX_FILES = 100_000
 MAX_BYTES = 64 * 1024**3
 MAX_MANIFEST_BYTES = 32 * 1024**2
+MAX_SNAPSHOT_RECEIPT_BYTES = 4096
+_SNAPSHOT_RECEIPT_KIND = "hometown-xr-verified-snapshot"
+_SNAPSHOT_IDENTITY_FIELDS = ("store_id", "snapshot_id", "required_precision")
+_SNAPSHOT_RECEIPT_FIELDS = (*_SNAPSHOT_IDENTITY_FIELDS, "sha256", "files")
 logger = logging.getLogger(__name__)
 _CODE_DIRS = {"scripts", "tests", "docs", "4090", "5090", ".github"}
 _CODE_SUFFIXES = {".py", ".ps1", ".md", ".txt", ".toml", ".json", ".yml", ".yaml"}
@@ -567,6 +571,33 @@ def verify_snapshot(path: str | Path) -> dict:
     }
 
 
+def _load_snapshot_receipt(path: str | Path) -> dict:
+    with Path(path).expanduser().open("rb") as handle:
+        data = handle.read(MAX_SNAPSHOT_RECEIPT_BYTES + 1)
+    if len(data) > MAX_SNAPSHOT_RECEIPT_BYTES:
+        raise ValueError("snapshot receipt exceeds its size limit")
+    try:
+        receipt = json.loads(data)
+    except ValueError as exc:
+        raise ValueError("invalid snapshot receipt JSON") from exc
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {"schema_version", "kind", *_SNAPSHOT_RECEIPT_FIELDS}
+        or type(receipt["schema_version"]) is not int
+        or receipt["schema_version"] != 1
+        or receipt["kind"] != _SNAPSHOT_RECEIPT_KIND
+    ):
+        raise ValueError("expected a verified snapshot receipt, not a code or source-check report")
+    for key, size in (("store_id", 32), ("snapshot_id", 32), ("sha256", 64)):
+        if not isinstance(receipt[key], str) or not re.fullmatch(rf"[0-9a-f]{{{size}}}", receipt[key]):
+            raise ValueError(f"invalid {key} in snapshot receipt")
+    if type(receipt["files"]) is not int or not 1 <= receipt["files"] <= MAX_FILES:
+        raise ValueError("invalid file count in snapshot receipt")
+    if receipt["required_precision"] not in (None, "fp16", "fp32"):
+        raise ValueError("invalid required precision in snapshot receipt")
+    return receipt
+
+
 def import_snapshot(
     root: Path,
     store: str | Path,
@@ -574,7 +605,14 @@ def import_snapshot(
     *,
     apply: bool = False,
     expected_sha256: str | None = None,
+    snapshot_receipt: str | Path | None = None,
 ) -> dict:
+    receipt = None
+    if snapshot_receipt is not None:
+        if expected_sha256 is not None:
+            raise ValueError("choose either a snapshot receipt or an expected SHA-256, not both")
+        receipt = _load_snapshot_receipt(snapshot_receipt)
+        expected_sha256 = receipt["sha256"]
     if expected_sha256 is not None:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
             raise ValueError("expected SHA-256 must contain exactly 64 hexadecimal digits")
@@ -590,6 +628,8 @@ def import_snapshot(
         raise ValueError("destination must be separate from the snapshot store")
     with _store_lock(source):
         control = _control(source)
+        if receipt and any(receipt[key] != control.get(key) for key in _SNAPSHOT_IDENTITY_FIELDS):
+            raise ValueError("snapshot receipt does not match the current store, snapshot, or precision")
         archive_path = _snapshot_path(source, control["snapshot_id"] or "")
         if (control.get("lease") or {}).get("state") == "active":
             raise ValueError("finish/export the owning workstation's work before receiving")
@@ -610,6 +650,8 @@ def import_snapshot(
                 raise ValueError("snapshot/store identity mismatch")
             if manifest.get("required_precision") != control.get("required_precision"):
                 raise ValueError("snapshot/store precision mismatch")
+            if receipt and len(manifest["files"]) != receipt["files"]:
+                raise ValueError("snapshot file count does not match the verified receipt")
             sha256 = _hash(archive_path)
             if expected_sha256 is not None and sha256 != expected_sha256:
                 raise ValueError("snapshot SHA-256 changed during verification")
@@ -624,6 +666,8 @@ def import_snapshot(
                 "required_precision": manifest.get("required_precision"),
                 "sha256": sha256,
             }
+            if receipt is not None:
+                result["receipt_verified"] = True
             if apply:
                 _config(staging, source, control, inventory(staging))
                 if target.exists():
@@ -764,7 +808,12 @@ def _require_idle_source(root: Path) -> None:
         raise ValueError("release the existing Git workstation lease before preparing the handoff")
 
 
-def prepare_handoff(root: Path, store: str | Path | None = None) -> dict:
+def prepare_handoff(
+    root: Path,
+    store: str | Path | None = None,
+    *,
+    snapshot_receipt: str | Path | None = None,
+) -> dict:
     """Verify an existing handoff without publishing, restoring, or taking ownership."""
     root = root.resolve()
     _require_idle_source(root)
@@ -773,6 +822,18 @@ def prepare_handoff(root: Path, store: str | Path | None = None) -> dict:
     config_path = root / CONFIG
     config = _json(config_path) if config_path.exists() else {}
     target = _store_path(root, store) if store is not None or config else None
+    receipt_path = None
+    if snapshot_receipt is not None:
+        requested = Path(snapshot_receipt).expanduser()
+        receipt_path = requested.resolve()
+        protected = (root, Path(__file__).resolve().parent, target)
+        if any(
+            path is not None and (path == receipt_path or path in receipt_path.parents)
+            for path in protected
+        ):
+            raise ValueError("snapshot receipt must be outside the project checkouts and store")
+        if requested.is_symlink() or receipt_path.exists() or not receipt_path.parent.is_dir():
+            raise ValueError("snapshot receipt requires a new file in an existing directory")
     files = inventory(root)
     logger.info("Checking %s portable source files before verifying the existing handoff", len(files))
     result = {
@@ -812,7 +873,7 @@ def prepare_handoff(root: Path, store: str | Path | None = None) -> dict:
     snapshot = verify_snapshot(_snapshot_path(target, control.get("snapshot_id") or ""))
     if any(
         snapshot[key] != control.get(key)
-        for key in ("store_id", "snapshot_id", "required_precision")
+        for key in _SNAPSHOT_IDENTITY_FIELDS
     ) or snapshot["required_precision"] != config.get("required_precision"):
         raise ValueError("verified archive does not match the store identity or precision")
     if (
@@ -824,6 +885,15 @@ def prepare_handoff(root: Path, store: str | Path | None = None) -> dict:
         raise ValueError("source or store changed during preparation; stop all writers and retry")
     _require_idle_source(root)
     result.update(ready=True, snapshot=snapshot)
+    if receipt_path is not None:
+        receipt = {
+            "schema_version": 1,
+            "kind": _SNAPSHOT_RECEIPT_KIND,
+            **{key: snapshot[key] for key in _SNAPSHOT_RECEIPT_FIELDS},
+        }
+        with receipt_path.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(receipt, indent=2) + "\n")
+        result["snapshot_receipt"] = str(receipt_path)
     return result
 
 
@@ -837,10 +907,13 @@ def register_parser(subparsers):
             command.add_argument("--yes", action="store_true")
         if action == "import":
             command.add_argument("--destination", type=Path, required=True)
-            command.add_argument("--expected-sha256", help="Require the verified archive hash.")
-    prepare = commands.add_parser("prepare", help="verify source and existing snapshot without writes")
+            pin = command.add_mutually_exclusive_group()
+            pin.add_argument("--expected-sha256", help="Require the verified archive hash.")
+            pin.add_argument("--snapshot-receipt", type=Path, help="Use the verified private receipt.")
+    prepare = commands.add_parser("prepare", help="verify source and existing snapshot without exporting")
     prepare.add_argument("--source", type=Path, help="Use an existing source checkout without changing it.")
     prepare.add_argument("--store", type=Path)
+    prepare.add_argument("--snapshot-receipt", type=Path, help="Write a new private receipt only if ready.")
     verify = commands.add_parser("verify")
     verify.add_argument("--path", type=Path, required=True)
     commands.add_parser("check", help="scan portable files locally without Git or a network")
@@ -851,10 +924,11 @@ def execute(args, root: Path) -> dict:
         return export_snapshot(root, args.store, apply=args.yes)
     if args.transfer_command == "import":
         return import_snapshot(
-            root, args.store, args.destination, apply=args.yes, expected_sha256=args.expected_sha256
+            root, args.store, args.destination, apply=args.yes, expected_sha256=args.expected_sha256,
+            snapshot_receipt=args.snapshot_receipt,
         )
     if args.transfer_command == "prepare":
-        return prepare_handoff(args.source or root, args.store)
+        return prepare_handoff(args.source or root, args.store, snapshot_receipt=args.snapshot_receipt)
     if args.transfer_command == "verify":
         return verify_snapshot(args.path)
     if args.transfer_command == "check":

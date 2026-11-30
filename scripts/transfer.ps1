@@ -8,10 +8,16 @@ Scan the source and verify its current snapshot without publishing it. Exit
 code 1 means the handoff is not ready, for example if the original store is
 disconnected. Preparation never starts a transfer.
 .EXAMPLE
-.\scripts\transfer.ps1 -Action import -Store E:\HometownXR-store -Destination C:\Projects\hometown-resume -ExpectedSha256 $Receipt.snapshot.sha256
+.\scripts\transfer.ps1 -Action prepare -Store E:\HometownXR-store -SnapshotReceipt C:\Private\hometown-snapshot.json
 
-Preview restoration of the exact archive verified in the preparation receipt.
-Only repeat with -Apply after confirming the preview and approving the restore.
+Write a new private receipt only after the configured source and its original
+store snapshot verify. The receipt is outside the project and snapshot store.
+.EXAMPLE
+.\scripts\transfer.ps1 -Action import -Store E:\HometownXR-store -Destination C:\Projects\hometown-resume -SnapshotReceipt C:\Private\hometown-snapshot.json
+
+Preview restoration of the same store and snapshot verified in the receipt.
+Only repeat with -Apply after approving the restore. -ExpectedSha256 remains
+available for older handoffs; the two options are mutually exclusive.
 #>
 param(
     [ValidateSet("prepare", "export", "import", "verify", "status", "check")]
@@ -21,11 +27,12 @@ param(
     [string]$Path,
     [string]$Source,
     [string]$ExpectedSha256,
+    [string]$SnapshotReceipt,
     [switch]$Apply
 )
 
 $ErrorActionPreference = "Stop"
-foreach ($Name in @("Store", "Destination", "Path", "Source", "ExpectedSha256")) {
+foreach ($Name in @("Store", "Destination", "Path", "Source", "ExpectedSha256", "SnapshotReceipt")) {
     if ($PSBoundParameters.ContainsKey($Name) -and [string]::IsNullOrWhiteSpace($PSBoundParameters[$Name])) {
         throw "$Name must not be blank."
     }
@@ -38,6 +45,12 @@ if ($Source -and $Action -ne "prepare") {
 }
 if ($ExpectedSha256 -and $Action -ne "import") {
     throw "ExpectedSha256 is valid only with import."
+}
+if ($SnapshotReceipt -and $Action -notin @("prepare", "import")) {
+    throw "SnapshotReceipt is valid only with prepare or import."
+}
+if ($SnapshotReceipt -and $ExpectedSha256) {
+    throw "Choose SnapshotReceipt or ExpectedSha256, not both."
 }
 if ($ExpectedSha256 -and $ExpectedSha256 -cnotmatch '^[a-fA-F0-9]{64}$') {
     throw "ExpectedSha256 must contain exactly 64 hexadecimal digits."
@@ -78,6 +91,7 @@ if ($Destination) { $Arguments += @("--destination", $Destination) }
 if ($Path) { $Arguments += @("--path", $Path) }
 if ($Source) { $Arguments += @("--source", $Source) }
 if ($ExpectedSha256) { $Arguments += @("--expected-sha256", $ExpectedSha256) }
+if ($SnapshotReceipt) { $Arguments += @("--snapshot-receipt", $SnapshotReceipt) }
 if ($Apply) { $Arguments += "--yes" }
 Push-Location $Root
 try {

@@ -184,6 +184,110 @@ def test_hash_prevents_applying_a_different_snapshot_after_preview(project, publ
     assert not (store / ".transfer-lock").exists()
 
 
+def test_verified_receipt_pins_import_and_contains_no_local_paths(project, published, tmp_path):
+    store, _ = published
+    receipt = tmp_path / "private snapshot receipt.json"
+    before = transfer.inventory(project)
+    prepared = transfer.prepare_handoff(project, snapshot_receipt=receipt)
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+
+    assert prepared["ready"] and prepared["snapshot_receipt"] == str(receipt)
+    assert set(payload) == {
+        "schema_version", "kind", "store_id", "snapshot_id", "required_precision", "sha256", "files",
+    }
+    assert payload["kind"] == "hometown-xr-verified-snapshot"
+    assert payload["sha256"] == prepared["snapshot"]["sha256"]
+    assert transfer.inventory(project) == before
+    assert not (store / ".transfer-lock").exists()
+    original = receipt.read_bytes()
+
+    target = tmp_path / "restored"
+    preview = transfer.import_snapshot(project, store, target, snapshot_receipt=receipt)
+    assert preview["receipt_verified"] and not preview["applied"] and not target.exists()
+    result = transfer.import_snapshot(project, store, target, apply=True, snapshot_receipt=receipt)
+    assert result["receipt_verified"] and result["applied"]
+    assert result["snapshot_id"] == payload["snapshot_id"]
+    assert receipt.read_bytes() == original
+
+
+def test_prepare_does_not_write_a_receipt_for_an_unavailable_store(project, published, tmp_path):
+    store, _ = published
+    store.rename(store.with_name("disconnected"))
+    receipt = tmp_path / "receipt.json"
+    result = transfer.prepare_handoff(project, snapshot_receipt=receipt)
+    assert not result["ready"] and not receipt.exists()
+
+
+def test_prepare_never_overwrites_an_existing_receipt(project, published, tmp_path):
+    receipt = tmp_path / "receipt.json"
+    receipt.write_bytes(b"previous receipt")
+    with pytest.raises(ValueError, match="new file"):
+        transfer.prepare_handoff(project, snapshot_receipt=receipt)
+    assert receipt.read_bytes() == b"previous receipt"
+
+
+@pytest.mark.parametrize("location", ["checkout", "store"])
+def test_prepare_refuses_receipts_inside_source_or_store(project, published, location):
+    store, _ = published
+    receipt = (project if location == "checkout" else store) / "receipt.json"
+    with pytest.raises(ValueError, match="outside"):
+        transfer.prepare_handoff(project, snapshot_receipt=receipt)
+    assert not receipt.exists()
+
+
+def test_receipt_does_not_follow_a_later_snapshot(project, published, tmp_path):
+    store, _ = published
+    receipt = tmp_path / "receipt.json"
+    target = tmp_path / "restored"
+    transfer.prepare_handoff(project, snapshot_receipt=receipt)
+    assert transfer.import_snapshot(project, store, target, snapshot_receipt=receipt)["valid"]
+    transfer.export_snapshot(project, store, apply=True)
+    with pytest.raises(ValueError, match="does not match the current store"):
+        transfer.import_snapshot(project, store, target, apply=True, snapshot_receipt=receipt)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("field, message", [
+    ("store_id", "current store"),
+    ("snapshot_id", "current store"),
+    ("required_precision", "current store"),
+    ("sha256", "SHA-256"),
+    ("files", "file count"),
+])
+def test_receipt_rejects_wrong_identity_or_archive_metadata(project, published, tmp_path, field, message):
+    store, _ = published
+    receipt = tmp_path / "receipt.json"
+    transfer.prepare_handoff(project, snapshot_receipt=receipt)
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    if field == "files":
+        payload[field] += 1
+    elif field == "required_precision":
+        payload[field] = "fp16" if payload[field] != "fp16" else "fp32"
+    else:
+        payload[field] = "0" * len(payload[field])
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
+    target = tmp_path / "restored"
+    with pytest.raises(ValueError, match=message):
+        transfer.import_snapshot(project, store, target, apply=True, snapshot_receipt=receipt)
+    assert not target.exists()
+    assert not (store / ".transfer-lock").exists()
+
+
+@pytest.mark.parametrize("contents, message", [
+    (b'{"code":{"sha256":"123"},"source_check":{"ready":false}}', "not a code or source-check report"),
+    (b"not JSON", "invalid snapshot receipt JSON"),
+    (b" " * (transfer.MAX_SNAPSHOT_RECEIPT_BYTES + 1), "size limit"),
+])
+def test_import_refuses_non_snapshot_receipt_files(project, published, tmp_path, contents, message):
+    store, _ = published
+    receipt = tmp_path / "unverified.json"
+    receipt.write_bytes(contents)
+    target = tmp_path / "restored"
+    with pytest.raises(ValueError, match=message):
+        transfer.import_snapshot(project, store, target, apply=True, snapshot_receipt=receipt)
+    assert not target.exists()
+
+
 @pytest.mark.parametrize("cli", ["main.py", "portable_transfer.py"])
 @pytest.mark.parametrize("connected", [True, False])
 def test_prepare_cli_reports_readiness_for_explicit_source(project, published, cli, connected):
@@ -298,6 +402,8 @@ def test_shipped_receiver_can_inspect_its_parent_store(published, tmp_path):
         ("prepare", ["-Apply"], "Apply is valid only with export or import"),
         ("prepare", ["-ExpectedSha256", "f" * 64], "ExpectedSha256 is valid only with import"),
         ("import", ["-ExpectedSha256", "oops"], "exactly 64 hexadecimal digits"),
+        ("verify", ["-SnapshotReceipt", "unused"], "SnapshotReceipt is valid only with prepare or import"),
+        ("import", ["-SnapshotReceipt", "unused", "-ExpectedSha256", "f" * 64], "not both"),
     ],
 )
 def test_powershell_transfer_rejects_inapplicable_options(action, arguments, message, tmp_path):
@@ -342,6 +448,37 @@ def test_powershell_import_enforces_expected_hash(published, tmp_path):
     assert run.returncode == 1
     assert "expected handoff receipt" in run.stderr
     assert not target.exists()
+
+
+def test_powershell_prepare_and_import_use_private_receipt(project, published, tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    powershell = shutil.which("pwsh")
+    if not powershell:
+        pytest.skip("PowerShell is not installed")
+    store, _ = published
+    receipt = tmp_path / "private receipt.json"
+    script = Path(transfer.__file__).parent / "scripts/transfer.ps1"
+    command = [powershell, "-NoProfile", "-File", str(script)]
+
+    prepare = subprocess.run(
+        [*command, "-Action", "prepare", "-Source", str(project), "-Store", str(store),
+         "-SnapshotReceipt", str(receipt)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert prepare.returncode == 0, prepare.stderr
+    assert json.loads(prepare.stdout)["ready"] and receipt.is_file()
+
+    target = tmp_path / "restored"
+    preview = subprocess.run(
+        [*command, "-Action", "import", "-Store", str(store), "-Destination", str(target),
+         "-SnapshotReceipt", str(receipt)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout)["receipt_verified"] and not target.exists()
 
 
 def test_wal_changes_are_detected_before_claim(project, published):
