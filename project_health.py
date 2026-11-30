@@ -211,14 +211,25 @@ def build_health_checks(payload: dict, full: bool = False) -> list[dict]:
     add(
         "database_checkpoint",
         "pass" if database["synchronized"] else "fail",
-        "working database matches the shared archive" if database["synchronized"] else "working database and archive differ",
+        "working database matches the shared archive" if database["synchronized"]
+        else database.get("archive_error") or "working database and archive differ",
         "Create or restore a verified checkpoint" if not database["synchronized"] else None,
     )
+    progress_database = payload.get("progress_database")
+    if progress_database and progress_database["status"] != "current":
+        add(
+            "progress_database",
+            "warning" if progress_database["available"] else "fail",
+            progress_database["detail"],
+            None if progress_database["available"] else "Verify or explicitly restore the checkpoint",
+        )
     progress = payload["progress"]
     add(
         "active_sources",
-        "fail" if int(progress.get("processing", 0)) else "pass",
-        f"{progress.get('processing', 0)} source(s) marked processing",
+        "warning" if progress_database and not progress_database["available"]
+        else "fail" if int(progress.get("processing", 0)) else "pass",
+        "checkpoint not available" if progress_database and not progress_database["available"]
+        else f"{progress.get('processing', 0)} source(s) marked processing",
         "Recover or finish active source leases" if int(progress.get("processing", 0)) else None,
     )
     dependencies = payload["dependencies"]
@@ -333,7 +344,7 @@ def collect_story_storage_health(stories_dir: str | Path = STORIES_DIR) -> tuple
 
 def collect_project_health(profile_name: str = "auto", full: bool = False) -> dict:
     profile = get_hardware_profile(profile_name)
-    tracker = ProgressTracker()
+    tracker = ProgressTracker(read_only=True)
     signature = build_filter_signature()
     filters = tracker.get_filter_signature_summary(signature)
     plan = build_audit_plan(signature, per_crawl=2, tracker=tracker)
@@ -348,6 +359,7 @@ def collect_project_health(profile_name: str = "auto", full: bool = False) -> di
         "runtime": runtime_health(profile.name),
         "database": database_sync_status(),
         "progress": tracker.get_summary(),
+        "progress_database": tracker.database_status,
         "filters": filters,
         "evaluation": evaluation,
         "evaluation_plan": evaluation_plan(),

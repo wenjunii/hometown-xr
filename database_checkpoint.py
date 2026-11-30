@@ -38,17 +38,25 @@ def database_sync_status(
     database_exists = database.exists()
     archive_exists = archive.exists()
     database_digest = _sha256(database) if database_exists else None
-    archive_database_digest = _gzip_content_sha256(archive) if archive_exists else None
+    archive_database_digest = None
+    archive_error = None
+    if archive_exists:
+        try:
+            archive_database_digest = _gzip_content_sha256(archive)
+        except (OSError, EOFError) as exc:
+            archive_error = f"checkpoint archive cannot be read: {exc}"
     return {
         "synchronized": (
             database_exists
             and archive_exists
+            and archive_error is None
             and database_digest == archive_database_digest
         ),
         "database_exists": database_exists,
         "archive_exists": archive_exists,
         "database_sha256": database_digest,
         "archive_database_sha256": archive_database_digest,
+        "archive_error": archive_error,
     }
 
 

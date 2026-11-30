@@ -12,6 +12,7 @@ import sys
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 
 from config import (
     AUDIT_DEFAULT_PER_CRAWL,
@@ -288,10 +289,15 @@ def run(
 
 
 def show_status() -> None:
-    summary = ProgressTracker().get_summary()
+    tracker = ProgressTracker(read_only=True)
+    summary = tracker.get_summary()
     print("\n" + "=" * 62)
     print("  Hometown XR Extractor - Overall Status")
     print("=" * 62)
+    if tracker.database_status:
+        print(f"  Checkpoint:        {tracker.database_status['detail']}")
+        if not tracker.database_status["available"]:
+            return
     print(f"  Total files:       {summary['total_files']}")
     print(f"  Completed:         {summary['completed']}")
     print(f"  Pending:           {summary['pending']}")
@@ -305,7 +311,7 @@ def show_status() -> None:
     print(f"  Matches found:     {summary['total_matches']:,}")
     print("=" * 62)
 
-    rows = ProgressTracker().get_per_crawl_summary()
+    rows = tracker.get_per_crawl_summary()
     if rows:
         print("\n  Per-Crawl Breakdown:")
         print(f"  {'Crawl ID':<25} {'Done':>8} {'Total':>8} {'Failed':>8} {'Matches':>10}")
@@ -350,7 +356,9 @@ def retry_failed(
 
 
 def show_failures(crawl_id: str | None, examples: int) -> None:
-    result = ProgressTracker().get_failure_summary(crawl_id, examples)
+    tracker = ProgressTracker(read_only=True)
+    result = tracker.get_failure_summary(crawl_id, examples)
+    result["progress_database"] = tracker.database_status
     print(json.dumps(result, indent=2))
 
 
@@ -508,10 +516,13 @@ def _filter_command(args) -> None:
     from signatures import build_filter_signature, filter_contract
 
     signature = build_filter_signature(args.threshold, args.language_threshold)
-    tracker = ProgressTracker()
+    if args.filter_command != "status" and not args.yes:
+        raise SystemExit("Refusing to change checkpoint state without --yes")
+    tracker = ProgressTracker(read_only=args.filter_command == "status")
     if args.filter_command == "status":
         result = tracker.get_filter_signature_summary(signature)
         result["recent_adoptions"] = tracker.get_signature_adoptions()
+        result["progress_database"] = tracker.database_status
         contract = filter_contract(args.threshold, args.language_threshold)
         result["contract"] = {
             "schema_version": contract["schema_version"],
@@ -523,8 +534,6 @@ def _filter_command(args) -> None:
             "keyword_count": len(contract["keywords"]),
             "concept_anchor_count": len(contract["concept_anchors"]),
         }
-    elif not args.yes:
-        raise SystemExit("Refusing to change checkpoint state without --yes")
     elif args.filter_command == "stamp-current":
         from audit import archive_adoption_evidence, load_adoption_evidence
 
@@ -770,6 +779,7 @@ def main() -> None:
     maintenance_plan_parser.add_argument(
         "--profile", choices=["auto", *HARDWARE_PROFILES], default="auto"
     )
+    _add_gpu_evidence_arguments(maintenance_plan_parser)
     operations_parser = subparsers.add_parser(
         "operations",
         help="show or serve the read-only local operations dashboard",
@@ -783,6 +793,7 @@ def main() -> None:
         operations_action_parser.add_argument(
             "--profile", choices=["auto", *HARDWARE_PROFILES], default="auto"
         )
+        _add_gpu_evidence_arguments(operations_action_parser)
         if operations_action == "serve":
             operations_action_parser.add_argument("--host", default="127.0.0.1")
             operations_action_parser.add_argument("--port", type=int, default=8770)
@@ -1104,6 +1115,17 @@ def main() -> None:
     stories_quality_parser.add_argument("--issue", default="")
     stories_quality_parser.add_argument("--offset", type=int, default=0)
     stories_quality_parser.add_argument("--limit", type=int, default=20)
+    context_preview = stories_subparsers.add_parser(
+        "context-preview", help="preview contiguous context around verified accepted matches"
+    )
+    context_preview.add_argument("--export", help="primary structured .jsonl.gz export")
+    context_preview.add_argument("--short-export", help="short excerpts beside the export by default")
+    context_preview.add_argument("--reviews", help="existing human story reviews")
+    context_preview.add_argument("--language", default="")
+    context_preview.add_argument("--offset", type=int, default=0)
+    context_preview.add_argument("--limit", type=int, default=35)
+    context_preview.add_argument("--fetch-limit", type=int, default=0, help="exact archive fetches (0-10)")
+    context_preview.add_argument("--report", type=Path, help="new private JSON report path")
     stories_subparsers.add_parser(
         "verify",
         help="build and verify the story-fragment integrity catalog",
@@ -1297,8 +1319,12 @@ def main() -> None:
             serve_operations_dashboard,
         )
 
+        verification = {
+            "expected_commit": args.expected_commit,
+            "evidence_paths": _gpu_evidence_paths(args),
+        }
         if args.operations_command == "status":
-            print(json.dumps(collect_operations_status(args.profile), indent=2))
+            print(json.dumps(collect_operations_status(args.profile, **verification), indent=2))
         else:
             if not 1 <= args.port <= 65535:
                 parser.error("--port must be between 1 and 65535")
@@ -1307,6 +1333,7 @@ def main() -> None:
                 args.port,
                 args.profile,
                 args.open_browser,
+                **verification,
             )
     elif args.command == "list":
         list_crawls()
@@ -1462,7 +1489,10 @@ def main() -> None:
     elif args.command == "maintenance":
         from maintenance import collect_maintenance_plan
 
-        print(json.dumps(collect_maintenance_plan(args.profile), indent=2))
+        result = collect_maintenance_plan(
+            args.profile, expected_commit=args.expected_commit, evidence_paths=_gpu_evidence_paths(args)
+        )
+        print(json.dumps(result, indent=2))
     elif args.command == "evidence":
         from evidence_bundle import (
             export_evidence_bundle,
@@ -1595,6 +1625,33 @@ def main() -> None:
                 offset=args.offset,
                 limit=args.limit,
             )
+        except (OSError, ValueError, EOFError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, indent=2))
+    elif args.command == "stories" and args.stories_command == "context-preview":
+        from story_context_preview import build_context_preview
+        from story_review import DEFAULT_STORY_EXPORT, DEFAULT_STORY_REVIEWS
+
+        if args.report and (args.report.exists() or not args.report.parent.is_dir()):
+            parser.error("--report requires a new file in an existing directory")
+        try:
+            result = build_context_preview(
+                args.export or DEFAULT_STORY_EXPORT,
+                short_export_path=args.short_export,
+                reviews_path=args.reviews or DEFAULT_STORY_REVIEWS,
+                language=args.language,
+                offset=args.offset,
+                limit=args.limit,
+                fetch_limit=args.fetch_limit,
+            )
+            if args.report:
+                with args.report.open("x", encoding="utf-8") as handle:
+                    json.dump(result, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                result = {
+                    **{key: value for key, value in result.items() if key != "previews"},
+                    "report": str(args.report),
+                }
         except (OSError, ValueError, EOFError) as exc:
             parser.error(str(exc))
         print(json.dumps(result, indent=2))

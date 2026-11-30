@@ -251,10 +251,15 @@ def expand_story_window(
     after: int = STORY_CONTEXT_AFTER_PARAGRAPHS,
     max_paragraphs: int = PASSAGE_MAX_PARAGRAPHS,
     max_chars: int = PASSAGE_MAX_CHARS,
+    include_linked_context: bool = True,
+    seed_end_index: int | None = None,
 ) -> StoryWindow:
     """Build a deterministic story window without reclassifying context."""
     if not 0 <= seed_index < len(paragraphs):
         raise IndexError("seed index is outside the document")
+    seed_end = seed_index if seed_end_index is None else seed_end_index
+    if not seed_index <= seed_end < len(paragraphs):
+        raise IndexError("seed span is outside the document")
     if before < 0 or after < 0:
         raise ValueError("context paragraph limits cannot be negative")
     if max_paragraphs <= 0 or max_chars <= 0:
@@ -262,9 +267,12 @@ def expand_story_window(
     if source_paragraphs is not None and len(source_paragraphs) != len(paragraphs):
         raise ValueError("source and normalized paragraphs must have the same length")
 
-    seed = paragraphs[seed_index]
+    seed_indices = list(range(seed_index, seed_end + 1))
+    seed = "\n\n".join(paragraphs[index] for index in seed_indices)
+    if len(seed_indices) > max_paragraphs:
+        raise ValueError("seed span exceeds the story paragraph limit")
     source_values = source_paragraphs if source_paragraphs is not None else paragraphs
-    before_limit = min(before, max(0, max_paragraphs - 1))
+    before_limit = min(before, max_paragraphs - len(seed_indices))
     before_indices, before_reason, selected_chars = _collect_context(
         paragraphs,
         seed_index,
@@ -273,11 +281,11 @@ def expand_story_window(
         len(seed),
         max_chars,
     )
-    remaining = max(0, max_paragraphs - 1 - len(before_indices))
+    remaining = max_paragraphs - len(seed_indices) - len(before_indices)
     after_limit = min(after, remaining)
     after_indices, after_reason, _selected_chars = _collect_context(
         paragraphs,
-        seed_index,
+        seed_end,
         1,
         after_limit,
         selected_chars,
@@ -290,16 +298,18 @@ def expand_story_window(
     ):
         after_indices.pop()
 
-    local_indices = [*reversed(before_indices), seed_index, *after_indices]
+    local_indices = [*reversed(before_indices), *seed_indices, *after_indices]
     local_chars = sum(len(paragraphs[index]) + 2 for index in local_indices)
-    linked_indices, linked_context = _linked_loss_context(
-        paragraphs,
-        seed_index,
-        scan_limit=STORY_REFERENCE_SCAN_PARAGRAPHS,
-        after_limit=STORY_REFERENCE_CONTEXT_PARAGRAPHS,
-        max_paragraphs=max(0, max_paragraphs - len(local_indices)),
-        max_chars=max(0, max_chars - local_chars),
-    )
+    linked_indices, linked_context = [], None
+    if include_linked_context and seed_end == seed_index:
+        linked_indices, linked_context = _linked_loss_context(
+            paragraphs,
+            seed_index,
+            scan_limit=STORY_REFERENCE_SCAN_PARAGRAPHS,
+            after_limit=STORY_REFERENCE_CONTEXT_PARAGRAPHS,
+            max_paragraphs=max(0, max_paragraphs - len(local_indices)),
+            max_chars=max(0, max_chars - local_chars),
+        )
     linked_indices = [index for index in linked_indices if index not in local_indices]
     if not linked_indices:
         linked_context = None
@@ -310,6 +320,8 @@ def expand_story_window(
         role = (
             "seed"
             if paragraph_index == seed_index
+            else "seed_continuation"
+            if seed_index < paragraph_index <= seed_end
             else "referenced_event"
             if linked_context
             and paragraph_index == linked_context["origin_paragraph_index"]
@@ -357,6 +369,7 @@ def expand_story_window(
                 else "verbatim_extracted_paragraphs"
             ),
             "seed_paragraph_index": seed_index,
+            **({"seed_end_paragraph_index": seed_end} if seed_end != seed_index else {}),
             "start_paragraph_index": ordered_indices[0],
             "end_paragraph_index": ordered_indices[-1],
             "paragraph_count": len(rows),

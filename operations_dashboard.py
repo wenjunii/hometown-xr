@@ -24,7 +24,7 @@ from story_operations import read_story_run_state, story_failure_status
 
 logger = logging.getLogger(__name__)
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict = {"at": 0.0, "profile": None, "payload": None}
+_CACHE: dict = {"at": 0.0, "key": None, "payload": None}
 
 
 def _read_json(path: Path) -> dict | None:
@@ -34,18 +34,25 @@ def _read_json(path: Path) -> dict | None:
         return None
 
 
-def collect_operations_status(profile_name: str = "auto", cache_seconds: int = 5) -> dict:
+def collect_operations_status(
+    profile_name: str = "auto",
+    cache_seconds: int = 5,
+    *,
+    expected_commit: str | None = None,
+    evidence_paths: dict[str, str] | None = None,
+) -> dict:
     profile = get_hardware_profile(profile_name)
+    cache_key = (profile.name, expected_commit, tuple(sorted((evidence_paths or {}).items())))
     now = time.monotonic()
     with _CACHE_LOCK:
         if (
             _CACHE["payload"] is not None
-            and _CACHE["profile"] == profile.name
+            and _CACHE["key"] == cache_key
             and now - float(_CACHE["at"]) < cache_seconds
         ):
             return _CACHE["payload"]
 
-    tracker = ProgressTracker()
+    tracker = ProgressTracker(read_only=True)
     progress = tracker.get_summary()
     failures = tracker.get_failure_summary(examples_per_category=0)
     campaign = evaluation_campaign(include_samples=False)
@@ -54,7 +61,9 @@ def collect_operations_status(profile_name: str = "auto", cache_seconds: int = 5
     story_failures = story_failure_status()
     curation = _read_json(DATA_DIR / "exports" / "story_curation_report.json") or {}
     owner = _read_json(WORKSTATION_OWNER_PATH) or {}
-    maintenance = collect_maintenance_plan(profile.name)
+    maintenance = collect_maintenance_plan(
+        profile.name, expected_commit=expected_commit, evidence_paths=evidence_paths, tracker=tracker
+    )
     metrics = compare_profiles()
     latest = latest_metrics() or {}
     total = int(progress.get("total_files", 0))
@@ -63,6 +72,7 @@ def collect_operations_status(profile_name: str = "auto", cache_seconds: int = 5
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "read_only": True,
+        "progress_database": tracker.database_status,
         "profile": {
             "name": profile.name,
             "workers": profile.workers,
@@ -86,6 +96,7 @@ def collect_operations_status(profile_name: str = "auto", cache_seconds: int = 5
         },
         "evaluation": campaign,
         "evidence": evidence,
+        "migration": maintenance["model_migration"],
         "metrics": metrics,
         "stories": {
             "run": {
@@ -117,7 +128,7 @@ def collect_operations_status(profile_name: str = "auto", cache_seconds: int = 5
         "actions": maintenance.get("actions", []),
     }
     with _CACHE_LOCK:
-        _CACHE.update({"at": now, "profile": profile.name, "payload": payload})
+        _CACHE.update({"at": now, "key": cache_key, "payload": payload})
     return payload
 
 
@@ -128,7 +139,7 @@ _HTML = """<!doctype html>
 <main><div id="error" hidden></div>
 <section data-panel="overview"><h1>Project status</h1><div class="metrics" id="summary"></div><div class="band"><div class="band-head"><h2>Next actions</h2><span id="branch"></span></div><div id="actions"></div></div></section>
 <section data-panel="crawl" hidden><h1>Crawl and recovery</h1><div class="metrics" id="crawlMetrics"></div><div class="band table-band"><div class="band-head"><h2>Failure categories</h2><span id="failureTotal"></span></div><table><thead><tr><th>Category</th><th>Sources</th></tr></thead><tbody id="failures"></tbody></table></div></section>
-<section data-panel="evidence" hidden><h1>Evaluation and profile evidence</h1><div class="metrics" id="evaluationMetrics"></div><div class="band table-band"><div class="band-head"><h2>GPU profiles</h2><span>Model and real-source checks</span></div><table><thead><tr><th>Profile</th><th>Bundle</th><th>Model</th><th>Workload</th></tr></thead><tbody id="profiles"></tbody></table></div><div class="band table-band"><div class="band-head"><h2>Campaign phases</h2><span id="campaignProgress"></span></div><table><thead><tr><th>Queue</th><th>Target</th><th>Complete</th><th>Available</th><th>Status</th></tr></thead><tbody id="phases"></tbody></table></div></section>
+<section data-panel="evidence" hidden><h1>Evaluation and profile evidence</h1><div class="metrics" id="evaluationMetrics"></div><div class="band table-band"><div class="band-head"><h2>GPU profiles</h2><span id="evidencePin"></span></div><table><thead><tr><th>Profile</th><th>Run metrics</th><th>Bundle</th><th>Pinned verification</th></tr></thead><tbody id="profiles"></tbody></table></div><div class="band table-band"><div class="band-head"><h2>Campaign phases</h2><span id="campaignProgress"></span></div><table><thead><tr><th>Queue</th><th>Target</th><th>Complete</th><th>Available</th><th>Status</th></tr></thead><tbody id="phases"></tbody></table></div></section>
 <section data-panel="stories" hidden><h1>Story pipeline</h1><div class="metrics" id="storyMetrics"></div><div class="band table-band"><div class="band-head"><h2>Curation</h2><span>Verbatim source stories</span></div><table><tbody id="curation"></tbody></table></div></section>
 </main><script src="/status.js"></script><script src="/app.js"></script></body></html>"""
 
@@ -140,11 +151,11 @@ _CSS = """
 _JS = """
 const $=id=>document.getElementById(id);const esc=v=>String(v??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));const number=v=>new Intl.NumberFormat().format(Number(v||0));
 function metric(label,value,small=''){return `<div class="metric"><span>${esc(label)}</span><strong>${esc(value)}</strong><small>${esc(small)}</small></div>`}function state(value,good=true){return `<span class="${good?'pass':'warn'}">${esc(value)}</span>`}
-function render(d){$('profile').textContent=`${d.profile.name} | ${d.profile.workers} workers`;$('updated').textContent=new Date(d.generated_at).toLocaleTimeString();$('branch').textContent=`${d.git.branch} @ ${String(d.git.commit).slice(0,8)}`;const c=d.crawl,e=d.evaluation,s=d.stories.run,profiles=d.evidence.profiles;
-$('summary').innerHTML=metric('Crawl',`${c.completion_pct}%`,`${number(c.completed)} / ${number(c.total_files)} sources`)+metric('Failures',number(c.failed),`${number(c.retryable)} retryable`)+metric('Evaluation',`${e.completed} / ${e.target}`,e.blocked_phases.length?'queues need refill':'campaign supplied')+metric('Stories',number(s.stories_written||0),s.status||'not started');
+function render(d){$('profile').textContent=`${d.profile.name} | ${d.profile.workers} workers`;$('updated').textContent=new Date(d.generated_at).toLocaleTimeString();$('branch').textContent=`${d.git.branch} @ ${String(d.git.commit).slice(0,8)}`;const c=d.crawl,e=d.evaluation,s=d.stories.run,m=d.migration,db=d.progress_database;
+$('summary').innerHTML=metric('Crawl',db?.available===false?'Unavailable':`${c.completion_pct}%`,db?.status==='current'?`${number(c.completed)} / ${number(c.total_files)} sources`:db?.detail||'')+metric('Failures',db?.available===false?'Unknown':number(c.failed),db?.available===false?'':`${number(c.retryable)} retryable`)+metric('Evaluation',`${e.completed} / ${e.target}`,e.blocked_phases.length?'queues need refill':'campaign supplied')+metric('Stories',number(s.stories_written||0),s.status||'not started');
 $('actions').innerHTML=d.actions.length?d.actions.map(a=>`<div class="action"><div class="priority">P${esc(a.priority)}</div><div><strong>${esc(a.area)}</strong><div>${esc(a.action)}</div><code>${esc(a.command)}</code></div></div>`).join(''):'<div class="action"><div class="priority">OK</div><div>No pending maintenance actions</div></div>';
-$('crawlMetrics').innerHTML=metric('Completed',number(c.completed),`${c.completion_pct}%`)+metric('Pending',number(c.pending))+metric('Processing',number(c.processing))+metric('Exhausted',number(c.attempts_exhausted));$('failureTotal').textContent=`${number(c.failed)} failed sources`;$('failures').innerHTML=Object.entries(c.failure_categories).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${number(v)}</td></tr>`).join('')||'<tr><td colspan="2">No failures</td></tr>';
-$('evaluationMetrics').innerHTML=metric('Campaign',`${e.completed} / ${e.target}`,`${e.queued} queued`)+metric('Remaining',e.remaining)+metric('Model bundles',d.evidence.complete_model_profiles.length,'of 3 profiles')+metric('Workload bundles',d.evidence.complete_workload_profiles.length,'of 3 profiles');$('profiles').innerHTML=Object.entries(profiles).map(([name,p])=>`<tr><td>${esc(name)}</td><td>${state(p.present?'present':'missing',p.present&&p.valid!==false)}</td><td>${state(p.model_snapshot?'ready':'missing',p.model_snapshot)}</td><td>${state(p.workload_benchmark?'ready':'missing',p.workload_benchmark)}</td></tr>`).join('');$('campaignProgress').textContent=`${Math.round(e.progress*100)}% complete`;$('phases').innerHTML=e.phases.map(p=>`<tr><td>${esc(p.id)}</td><td>${p.target}</td><td>${p.completed}</td><td>${p.available}</td><td>${state(p.blocked?'blocked':'ready',!p.blocked)}</td></tr>`).join('');
+$('crawlMetrics').innerHTML=db?.available===false?metric('Checkpoint','Unavailable',db.detail):metric('Completed',number(c.completed),`${c.completion_pct}%`)+metric('Pending',number(c.pending))+metric('Processing',number(c.processing))+metric('Exhausted',number(c.attempts_exhausted));$('failureTotal').textContent=db?.available===false?'Checkpoint unavailable':`${number(c.failed)} failed sources`;$('failures').innerHTML=Object.entries(c.failure_categories).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${number(v)}</td></tr>`).join('')||(db?.available===false?'<tr><td colspan="2">Unknown</td></tr>':'<tr><td colspan="2">No failures</td></tr>');
+$('evaluationMetrics').innerHTML=metric('Campaign',`${e.completed} / ${e.target}`,`${e.queued} queued`)+metric('Remaining',e.remaining)+metric('Measured GPUs',m.measured_profiles.length,'diagnostic runs')+metric('Verified GPUs',m.verified_profiles.length,'of 3 profiles');$('evidencePin').textContent=m.expected_commit?'Runtime '+m.expected_commit.slice(0,8):'No runtime pin';$('profiles').innerHTML=Object.entries(m.profile_verification).map(([name,v])=>`<tr><td>${esc(name)}</td><td>${m.measured_profiles.includes(name)?'recorded':'none'}</td><td>${state(v.present?'present':'missing',v.present)}</td><td>${state(v.verified?'verified':m.expected_commit?'not verified':'no pin',v.verified)}</td></tr>`).join('');$('campaignProgress').textContent=`${Math.round(e.progress*100)}% complete`;$('phases').innerHTML=e.phases.map(p=>`<tr><td>${esc(p.id)}</td><td>${p.target}</td><td>${p.completed}</td><td>${p.available}</td><td>${state(p.blocked?'blocked':'ready',!p.blocked)}</td></tr>`).join('');
 const sf=d.stories.failures,cur=d.stories.curation||{};$('storyMetrics').innerHTML=metric('Run',s.status||'not started',s.process_running?`${s.active_workers||0} active workers`:'stopped')+metric('Completed sources',number(s.completed_sources))+metric('Remaining',number(s.remaining_run_sources))+metric('Story failures',number(sf.sources),`${number(sf.quarantined_sources)} quarantined`);$('curation').innerHTML=[['Ranked stories',cur.stories],['Canonical stories',cur.canonical_stories],['Default eligible',cur.eligible_default],['Exact duplicates',cur.exact_duplicates],['Near duplicates',cur.near_duplicates]].map(([k,v])=>`<tr><th>${esc(k)}</th><td>${number(v)}</td></tr>`).join('');}
 function load(){const d=window.__HOMETOWN_STATUS__;if(d?.error){$('error').hidden=false;$('error').textContent=d.error;return}if(!d){$('error').hidden=false;$('error').textContent='Status payload unavailable';return}$('error').hidden=true;render(d)}$('refresh').onclick=()=>location.reload();document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('[data-panel]').forEach(x=>x.hidden=x.dataset.panel!==b.dataset.view)});load();setTimeout(()=>location.reload(),30000);
 """
@@ -153,6 +164,13 @@ function load(){const d=window.__HOMETOWN_STATUS__;if(d?.error){$('error').hidde
 class _OperationsHandler(BaseHTTPRequestHandler):
     server_version = "HometownXROperations/1"
     profile_name = "auto"
+    expected_commit = None
+    evidence_paths = None
+
+    def _status(self) -> dict:
+        return collect_operations_status(
+            self.profile_name, expected_commit=self.expected_commit, evidence_paths=self.evidence_paths
+        )
 
     def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
         self.send_response(status)
@@ -176,7 +194,7 @@ class _OperationsHandler(BaseHTTPRequestHandler):
             self._send(_JS.encode(), "text/javascript; charset=utf-8")
         elif path == "/status.js":
             try:
-                payload = collect_operations_status(self.profile_name)
+                payload = self._status()
             except Exception as exc:
                 logger.exception("Unable to collect operations status")
                 payload = {"error": str(exc)}
@@ -186,7 +204,7 @@ class _OperationsHandler(BaseHTTPRequestHandler):
             self._send(b"", "image/x-icon", HTTPStatus.NO_CONTENT)
         elif path == "/api/status":
             try:
-                payload = collect_operations_status(self.profile_name)
+                payload = self._status()
                 self._send(
                     json.dumps(payload).encode(),
                     "application/json; charset=utf-8",
@@ -210,10 +228,21 @@ def serve_operations_dashboard(
     port: int = 8770,
     profile_name: str = "auto",
     open_browser: bool = False,
+    *,
+    expected_commit: str | None = None,
+    evidence_paths: dict[str, str] | None = None,
 ) -> None:
     if profile_name != "auto" and profile_name not in HARDWARE_PROFILES:
         raise ValueError(f"unknown hardware profile: {profile_name}")
-    handler = type("OperationsHandler", (_OperationsHandler,), {"profile_name": profile_name})
+    handler = type(
+        "OperationsHandler",
+        (_OperationsHandler,),
+        {
+            "profile_name": profile_name,
+            "expected_commit": expected_commit,
+            "evidence_paths": evidence_paths,
+        },
+    )
     server = ThreadingHTTPServer((host, port), handler)
     url = f"http://{host}:{server.server_port}/"
     logger.info("Operations dashboard: %s", url)

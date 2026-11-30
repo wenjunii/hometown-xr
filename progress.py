@@ -26,6 +26,28 @@ from failure_analysis import classify_failure
 
 logger = logging.getLogger(__name__)
 
+_PROGRESS_COLUMNS = (
+    "file_path", "crawl_id", "status", "records_processed", "matches_found",
+    "error_message", "started_at", "completed_at",
+)
+_LEGACY_DEFAULTS = {
+    "attempt_count": "0",
+    "next_retry_at": "NULL",
+    "lease_id": "NULL",
+    "heartbeat_at": "NULL",
+    "filter_signature": "NULL",
+    "run_id": "NULL",
+}
+_ADOPTION_COLUMNS = (
+    "id", "adopted_at", "filter_signature", "crawl_id", "audit_id",
+    "audit_report_sha256", "rows_stamped",
+)
+
+
+def _empty_read_view(conn: sqlite3.Connection, table: str, columns: Iterable[str]) -> None:
+    projection = ", ".join(f"NULL AS {name}" for name in columns)
+    conn.execute(f"CREATE TEMP VIEW {table} AS SELECT {projection} WHERE 0")
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -43,8 +65,12 @@ class ClaimedFile:
 class ProgressTracker:
     """Track files and atomically lease ready work to crawler processes."""
 
-    def __init__(self, db_path: str | Path = DB_PATH):
-        self.db_path = str(db_path)
+    def __init__(self, db_path: str | Path | None = None, *, read_only: bool = False):
+        self.db_path = str(DB_PATH if db_path is None else db_path)
+        self.read_only = read_only
+        self.database_status: dict | None = None
+        if read_only:
+            return
         path = Path(self.db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         if (
@@ -58,10 +84,58 @@ class ProgressTracker:
             restore_database(DB_ARCHIVE_PATH, path)
         self._init_db()
 
+    def _readonly_conn(self) -> sqlite3.Connection:
+        path = Path(self.db_path).resolve()
+        conn = None
+        available = False
+        try:
+            with path.open("rb") as file:
+                header = file.read(20)
+            # A read-only SQLite connection may otherwise create missing WAL sidecars.
+            if header[18:20] == b"\x02\x02" and not all(
+                Path(str(path) + suffix).is_file() for suffix in ("-wal", "-shm")
+            ):
+                raise sqlite3.OperationalError("WAL checkpoint has missing sidecars")
+            conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+            conn.execute("PRAGMA temp_store = MEMORY")
+            columns = {row[1] for row in conn.execute("PRAGMA main.table_info(processing_state)")}
+            if not set(_PROGRESS_COLUMNS).issubset(columns):
+                raise sqlite3.DatabaseError("checkpoint is missing core progress columns")
+            missing = _LEGACY_DEFAULTS.keys() - columns
+            if missing:
+                projection = ", ".join(
+                    f"{sql} AS {name}" for name, sql in _LEGACY_DEFAULTS.items() if name in missing
+                )
+                conn.execute(
+                    f"CREATE TEMP VIEW processing_state AS "
+                    f"SELECT *, {projection} FROM main.processing_state"
+                )
+            adoptions = {row[1] for row in conn.execute("PRAGMA main.table_info(signature_adoptions)")}
+            if not set(_ADOPTION_COLUMNS).issubset(adoptions):
+                _empty_read_view(conn, "signature_adoptions", _ADOPTION_COLUMNS)
+            status = "legacy" if missing or not set(_ADOPTION_COLUMNS).issubset(adoptions) else "current"
+            available = True
+            detail = (
+                "Older checkpoint read without migrating it" if status == "legacy"
+                else "Checkpoint opened read-only"
+            )
+        except (OSError, sqlite3.Error) as exc:
+            if conn is not None:
+                conn.close()
+            status = "missing" if isinstance(exc, FileNotFoundError) else "unavailable"
+            detail = "Local checkpoint is missing; no restore was attempted" if status == "missing" else str(exc)
+            conn = sqlite3.connect(":memory:")
+            _empty_read_view(conn, "processing_state", (*_PROGRESS_COLUMNS, *_LEGACY_DEFAULTS))
+            _empty_read_view(conn, "signature_adoptions", _ADOPTION_COLUMNS)
+        conn.execute("PRAGMA query_only = ON")
+        self.database_status = {"status": status, "available": available, "detail": detail}
+        return conn
+
     def _get_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn = self._readonly_conn() if self.read_only else sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 30000")
+        if not self.read_only:
+            conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
     @contextmanager

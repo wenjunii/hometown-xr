@@ -63,7 +63,7 @@ def build_audit_plan(
     tracker: ProgressTracker | None = None,
 ) -> dict:
     """Build a read-only, deterministic sample of completed sources."""
-    tracker = tracker or ProgressTracker()
+    tracker = tracker or ProgressTracker(read_only=True)
     sources = tracker.sample_completed_for_audit(
         current_signature,
         per_crawl,
@@ -83,6 +83,7 @@ def build_audit_plan(
             "deterministic": True,
         },
         "total_sources": len(sources),
+        "progress_database": tracker.database_status,
         "sources_by_crawl": dict(sorted(by_crawl.items())),
         "sources_by_signature_state": dict(sorted(by_signature.items())),
         "preserves_historical_state": True,

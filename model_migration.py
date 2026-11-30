@@ -59,8 +59,11 @@ def build_model_migration_plan(
     }
     evaluation = evaluation or evaluation_status()
     signature = build_filter_signature()
+    progress_database = None
     if filters is None:
-        filters = ProgressTracker().get_filter_signature_summary(signature)
+        tracker = ProgressTracker(read_only=True)
+        filters = tracker.get_filter_signature_summary(signature)
+        progress_database = tracker.database_status
     dependencies = dependencies or validate_dependency_profiles()
     evidence = compare_gpu_evidence(expected_commit, evidence_paths, baseline_path=baseline)
     requirements = []
@@ -194,6 +197,7 @@ def build_model_migration_plan(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "ready": ready,
         "status": "ready_for_lock_update" if ready else "blocked",
+        "progress_database": progress_database,
         "baseline": {
             "path": str(baseline),
             "present": baseline.exists(),

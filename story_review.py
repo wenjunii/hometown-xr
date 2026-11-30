@@ -166,6 +166,9 @@ def build_quality_review_report(
                 "domain": _domain(row),
                 "semantic_score": seed.get("semantic_score"),
                 "accepted_match_paragraph": seed.get("paragraph", ""),
+                "capture": {
+                    name: row.get(name) for name in ("crawl_id", "source_file", "url", "warc_date")
+                },
                 "decision": decision,
                 **check,
             }

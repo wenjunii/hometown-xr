@@ -126,8 +126,8 @@ class _VisibleTextParser(HTMLParser):
         if not self.skip_depth:
             self.parts.append(data)
 
-    def text(self) -> str:
-        return _clean_document_text("".join(self.parts))
+    def text(self, *, normalize: bool = True) -> str:
+        return _clean_document_text("".join(self.parts), normalize=normalize)
 
 
 def _sha256_text(value: str) -> str:
@@ -421,17 +421,17 @@ def _decode_payload(payload: bytes, content_type: str) -> str:
     return payload.decode("utf-8", errors="replace")
 
 
-def _clean_document_text(value: str) -> str:
+def _clean_document_text(value: str, *, normalize: bool = True) -> str:
     value = value.replace("\r\n", "\n").replace("\r", "\n")
     paragraphs = []
     for raw in re.split(r"\n\s*\n", value):
-        cleaned = " ".join(normalize_extracted_text(raw).split())
+        cleaned = " ".join(normalize_extracted_text(raw).split()) if normalize else raw.strip()
         if cleaned:
             paragraphs.append(cleaned)
     return "\n\n".join(paragraphs)
 
 
-def extract_visible_document(payload: bytes, content_type: str) -> str:
+def extract_visible_document(payload: bytes, content_type: str, *, normalize: bool = True) -> str:
     decoded = _decode_payload(payload, content_type)
     if "html" in content_type.casefold() or re.search(
         r"<\s*(?:html|body|article|p|div)\b", decoded[:8192], re.IGNORECASE
@@ -439,8 +439,8 @@ def extract_visible_document(payload: bytes, content_type: str) -> str:
         parser = _VisibleTextParser()
         parser.feed(decoded)
         parser.close()
-        return parser.text()
-    return _clean_document_text(decoded)
+        return parser.text(normalize=normalize)
+    return _clean_document_text(decoded, normalize=normalize)
 
 
 def _paragraphs(document_text: str) -> list[str]:

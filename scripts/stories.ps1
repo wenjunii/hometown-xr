@@ -9,6 +9,11 @@ checkout can use an existing project environment with -PythonExecutable.
 .\scripts\stories.ps1 -Action quality -Language en -Issue insufficient_context -Limit 20
 
 Show a read-only queue for English excerpts with insufficient context.
+.EXAMPLE
+.\scripts\stories.ps1 -Action context-preview -Limit 35 -FetchLimit 5 -Report C:\Private\context-preview.json
+
+Check five exact archived captures and write a new private review report.
+Does not expand saved stories, run an LLM, or change filter decisions.
 #>
 param(
     [ValidateSet(
@@ -21,6 +26,7 @@ param(
         "retry",
         "report",
         "quality",
+        "context-preview",
         "verify",
         "pack",
         "unpack",
@@ -52,6 +58,11 @@ param(
     [string]$Language,
 
     [string]$Issue,
+
+    [ValidateRange(0, 10)]
+    [int]$FetchLimit = 0,
+
+    [string]$Report,
 
     [ValidateRange(0, 2147483647)]
     [int]$Offset = 0,
@@ -102,8 +113,8 @@ $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $LockPath = Join-Path $Root "data\.crawler.lock"
 $StopPath = Join-Path $Root "data\.story-stop-request.json"
 if ($PSBoundParameters.ContainsKey("PythonExecutable")) {
-    if ($Action -ne "quality") {
-        throw "PythonExecutable is valid only with -Action quality."
+    if ($Action -notin @("quality", "context-preview")) {
+        throw "PythonExecutable is valid only with -Action quality or context-preview."
     }
     if ([string]::IsNullOrWhiteSpace($PythonExecutable) -or
         -not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
@@ -112,7 +123,7 @@ if ($PSBoundParameters.ContainsKey("PythonExecutable")) {
     $Python = (Resolve-Path -LiteralPath $PythonExecutable).ProviderPath
 }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
-    if ($Action -eq "quality") {
+    if ($Action -in @("quality", "context-preview")) {
         throw "Virtual environment is missing. Pass -PythonExecutable from an existing project environment."
     }
     throw "Virtual environment is missing. Run .\scripts\setup.ps1 first."
@@ -153,16 +164,22 @@ if ($Category -and $Action -ne "retry") {
 }
 if (
     $PSBoundParameters.ContainsKey("Limit") -and
-    $Action -notin @("status", "plan", "enrich", "failures", "quality", "full-plan", "full-status", "full-recover")
+    $Action -notin @("status", "plan", "enrich", "failures", "quality", "context-preview", "full-plan", "full-status", "full-recover")
 ) {
     throw "Limit is not valid with Action $Action."
 }
 if (
-    ($Export -or $ShortExport -or $Reviews -or $Language -or $Issue -or
+    ($Export -or $ShortExport -or $Reviews -or $Language -or
         $PSBoundParameters.ContainsKey("Offset")) -and
-    $Action -ne "quality"
+    $Action -notin @("quality", "context-preview")
 ) {
-    throw "Export, ShortExport, Reviews, Language, Issue, and Offset require quality."
+    throw "Export, ShortExport, Reviews, Language, and Offset require quality or context-preview."
+}
+if ($Issue -and $Action -ne "quality") {
+    throw "Issue is valid only with -Action quality."
+}
+if (($PSBoundParameters.ContainsKey("FetchLimit") -or $Report) -and $Action -ne "context-preview") {
+    throw "FetchLimit and Report require -Action context-preview."
 }
 if ($All -and ($Crawl -or $Source)) {
     throw "All cannot be combined with Crawl or Source."
@@ -332,7 +349,7 @@ if ($Action -eq "serve") {
 if ($Action -eq "curate") {
     $Arguments += @("--near-distance", $NearDistance)
 }
-if ($Action -eq "quality") {
+if ($Action -in @("quality", "context-preview")) {
     $Arguments = @("-B") + $Arguments + @("--limit", $Limit, "--offset", $Offset)
     foreach ($Item in @{
         export = $Export
@@ -344,6 +361,10 @@ if ($Action -eq "quality") {
         if (-not [string]::IsNullOrWhiteSpace($Item.Value)) {
             $Arguments += @("--$($Item.Key)", $Item.Value)
         }
+    }
+    if ($Action -eq "context-preview") {
+        $Arguments += @("--fetch-limit", $FetchLimit)
+        if ($Report) { $Arguments += @("--report", $Report) }
     }
 }
 Push-Location $Root
