@@ -12,6 +12,7 @@ import sys
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 
 from config import (
     AUDIT_DEFAULT_PER_CRAWL,
@@ -197,9 +198,9 @@ def run(
 
     ownership_context = nullcontext(None)
     if workstation_guard:
-        from workstation_guard import WorkstationLease
+        from workstation_guard import get_workstation_lease
 
-        ownership_context = WorkstationLease(settings.profile_name)
+        ownership_context = get_workstation_lease(settings.profile_name)
 
     try:
         with CrawlerRunLock(settings.profile_name), ownership_context as ownership:
@@ -288,10 +289,15 @@ def run(
 
 
 def show_status() -> None:
-    summary = ProgressTracker().get_summary()
+    tracker = ProgressTracker(read_only=True)
+    summary = tracker.get_summary()
     print("\n" + "=" * 62)
     print("  Hometown XR Extractor - Overall Status")
     print("=" * 62)
+    if tracker.database_status:
+        print(f"  Checkpoint:        {tracker.database_status['detail']}")
+        if not tracker.database_status["available"]:
+            return
     print(f"  Total files:       {summary['total_files']}")
     print(f"  Completed:         {summary['completed']}")
     print(f"  Pending:           {summary['pending']}")
@@ -305,7 +311,7 @@ def show_status() -> None:
     print(f"  Matches found:     {summary['total_matches']:,}")
     print("=" * 62)
 
-    rows = ProgressTracker().get_per_crawl_summary()
+    rows = tracker.get_per_crawl_summary()
     if rows:
         print("\n  Per-Crawl Breakdown:")
         print(f"  {'Crawl ID':<25} {'Done':>8} {'Total':>8} {'Failed':>8} {'Matches':>10}")
@@ -350,7 +356,9 @@ def retry_failed(
 
 
 def show_failures(crawl_id: str | None, examples: int) -> None:
-    result = ProgressTracker().get_failure_summary(crawl_id, examples)
+    tracker = ProgressTracker(read_only=True)
+    result = tracker.get_failure_summary(crawl_id, examples)
+    result["progress_database"] = tracker.database_status
     print(json.dumps(result, indent=2))
 
 
@@ -508,10 +516,13 @@ def _filter_command(args) -> None:
     from signatures import build_filter_signature, filter_contract
 
     signature = build_filter_signature(args.threshold, args.language_threshold)
-    tracker = ProgressTracker()
+    if args.filter_command != "status" and not args.yes:
+        raise SystemExit("Refusing to change checkpoint state without --yes")
+    tracker = ProgressTracker(read_only=args.filter_command == "status")
     if args.filter_command == "status":
         result = tracker.get_filter_signature_summary(signature)
         result["recent_adoptions"] = tracker.get_signature_adoptions()
+        result["progress_database"] = tracker.database_status
         contract = filter_contract(args.threshold, args.language_threshold)
         result["contract"] = {
             "schema_version": contract["schema_version"],
@@ -523,8 +534,6 @@ def _filter_command(args) -> None:
             "keyword_count": len(contract["keywords"]),
             "concept_anchor_count": len(contract["concept_anchors"]),
         }
-    elif not args.yes:
-        raise SystemExit("Refusing to change checkpoint state without --yes")
     elif args.filter_command == "stamp-current":
         from audit import archive_adoption_evidence, load_adoption_evidence
 
@@ -690,6 +699,27 @@ def _audit_command(args) -> None:
         _shutdown_signal_count = 0
 
 
+def _add_gpu_evidence_arguments(parser: argparse.ArgumentParser, *, require_commit=False) -> None:
+    parser.add_argument(
+        "--expected-commit",
+        required=require_commit,
+        help="exact 40-character runtime commit from the handoff, not the current branch head",
+    )
+    for profile in HARDWARE_PROFILES:
+        parser.add_argument(
+            f"--evidence-{profile}",
+            help=f"path to the {profile} bundle (default: its local checkpoint bundle)",
+        )
+
+
+def _gpu_evidence_paths(args: argparse.Namespace) -> dict[str, str]:
+    return {
+        profile: path
+        for profile in HARDWARE_PROFILES
+        if (path := getattr(args, f"evidence_{profile}"))
+    }
+
+
 def main() -> None:
     global _shutdown_event, _shutdown_signal_count
     parser = argparse.ArgumentParser(
@@ -749,6 +779,7 @@ def main() -> None:
     maintenance_plan_parser.add_argument(
         "--profile", choices=["auto", *HARDWARE_PROFILES], default="auto"
     )
+    _add_gpu_evidence_arguments(maintenance_plan_parser)
     operations_parser = subparsers.add_parser(
         "operations",
         help="show or serve the read-only local operations dashboard",
@@ -762,6 +793,7 @@ def main() -> None:
         operations_action_parser.add_argument(
             "--profile", choices=["auto", *HARDWARE_PROFILES], default="auto"
         )
+        _add_gpu_evidence_arguments(operations_action_parser)
         if operations_action == "serve":
             operations_action_parser.add_argument("--host", default="127.0.0.1")
             operations_action_parser.add_argument("--port", type=int, default=8770)
@@ -820,6 +852,9 @@ def main() -> None:
             )
             owner_parser.add_argument("--force-recovery", action="store_true")
 
+    from portable_transfer import register_parser as register_transfer_parser
+
+    register_transfer_parser(subparsers)
     checkpoint_parser = subparsers.add_parser(
         "checkpoint",
         help="verify and compact durable state for handoff",
@@ -916,6 +951,7 @@ def main() -> None:
     benchmark_parser.add_argument("--sources", type=int, default=5)
     benchmark_parser.add_argument("--worker-count", type=int, action="append")
     benchmark_parser.add_argument("--apply", action="store_true")
+    benchmark_parser.add_argument("--precision", choices=["fp32", "fp16"])
 
     evidence_parser = subparsers.add_parser(
         "evidence",
@@ -934,6 +970,11 @@ def main() -> None:
     evidence_import = evidence_subparsers.add_parser("import")
     evidence_import.add_argument("--path", required=True)
     evidence_import.add_argument("--yes", action="store_true")
+    evidence_compare = evidence_subparsers.add_parser(
+        "compare", help="compare three pinned GPU bundles without importing or approving them"
+    )
+    _add_gpu_evidence_arguments(evidence_compare, require_commit=True)
+    evidence_compare.add_argument("--baseline", default=str(MODEL_BASELINE_PATH))
 
     model_parser = subparsers.add_parser(
         "model-validation",
@@ -950,6 +991,7 @@ def main() -> None:
         "--profile", choices=["auto", *HARDWARE_PROFILES], default="auto"
     )
     model_capture.add_argument("--limit", type=int)
+    model_capture.add_argument("--precision", choices=["fp32", "fp16"])
     model_compare = model_subparsers.add_parser("compare")
     model_compare.add_argument("--baseline", default=str(MODEL_BASELINE_PATH))
     model_compare.add_argument("--candidate", required=True)
@@ -968,6 +1010,7 @@ def main() -> None:
     )
     for migration_action in ("plan", "validate", "approve"):
         migration_action_parser = migration_subparsers.add_parser(migration_action)
+        _add_gpu_evidence_arguments(migration_action_parser)
         migration_action_parser.add_argument(
             "--baseline",
             default=str(MODEL_BASELINE_PATH),
@@ -980,6 +1023,7 @@ def main() -> None:
                     / "evaluation"
                     / f"model-candidate-{migration_profile}.json"
                 ),
+                help="raw snapshot for diagnostics when comparable bundle evidence is missing",
             )
         if migration_action == "approve":
             migration_action_parser.add_argument(
@@ -1059,6 +1103,29 @@ def main() -> None:
         "report",
         help="write the story research-quality report",
     )
+    stories_quality_parser = stories_subparsers.add_parser(
+        "quality", help="read a flagged review queue from existing story exports"
+    )
+    stories_quality_parser.add_argument("--export", help="primary structured .jsonl.gz export")
+    stories_quality_parser.add_argument(
+        "--short-export", help="short excerpts (default: stories_short.jsonl.gz beside the export)"
+    )
+    stories_quality_parser.add_argument("--reviews", help="existing human story reviews")
+    stories_quality_parser.add_argument("--language", default="")
+    stories_quality_parser.add_argument("--issue", default="")
+    stories_quality_parser.add_argument("--offset", type=int, default=0)
+    stories_quality_parser.add_argument("--limit", type=int, default=20)
+    context_preview = stories_subparsers.add_parser(
+        "context-preview", help="preview contiguous context around verified accepted matches"
+    )
+    context_preview.add_argument("--export", help="primary structured .jsonl.gz export")
+    context_preview.add_argument("--short-export", help="short excerpts beside the export by default")
+    context_preview.add_argument("--reviews", help="existing human story reviews")
+    context_preview.add_argument("--language", default="")
+    context_preview.add_argument("--offset", type=int, default=0)
+    context_preview.add_argument("--limit", type=int, default=35)
+    context_preview.add_argument("--fetch-limit", type=int, default=0, help="exact archive fetches (0-10)")
+    context_preview.add_argument("--report", type=Path, help="new private JSON report path")
     stories_subparsers.add_parser(
         "verify",
         help="build and verify the story-fragment integrity catalog",
@@ -1252,8 +1319,12 @@ def main() -> None:
             serve_operations_dashboard,
         )
 
+        verification = {
+            "expected_commit": args.expected_commit,
+            "evidence_paths": _gpu_evidence_paths(args),
+        }
         if args.operations_command == "status":
-            print(json.dumps(collect_operations_status(args.profile), indent=2))
+            print(json.dumps(collect_operations_status(args.profile, **verification), indent=2))
         else:
             if not 1 <= args.port <= 65535:
                 parser.error("--port must be between 1 and 65535")
@@ -1262,6 +1333,7 @@ def main() -> None:
                 args.port,
                 args.profile,
                 args.open_browser,
+                **verification,
             )
     elif args.command == "list":
         list_crawls()
@@ -1347,14 +1419,21 @@ def main() -> None:
                     indent=2,
                 )
             )
+    elif args.command == "transfer":
+        from portable_transfer import execute
+
+        result = execute(args, DATA_DIR.parent)
+        print(json.dumps(result, indent=2))
+        if result.get("ready") is False:
+            raise SystemExit(1)
     elif args.command == "workstation":
-        from workstation_guard import WorkstationLease
+        from workstation_guard import get_workstation_lease
 
         profile = get_hardware_profile(args.profile)
         lease_hours = getattr(args, "lease_hours", WORKSTATION_LEASE_HOURS)
         if lease_hours <= 0:
             parser.error("--lease-hours must be positive")
-        lease = WorkstationLease(profile.name, lease_hours=lease_hours)
+        lease = get_workstation_lease(profile.name, lease_hours=lease_hours)
         if args.workstation_command == "status":
             result = lease.status(include_preflight=args.preflight)
         elif args.workstation_command == "preflight":
@@ -1386,6 +1465,8 @@ def main() -> None:
                 parser.error("--worker-count must be positive")
             if args.apply and not args.real:
                 parser.error("--apply is only valid with --real")
+            if args.precision and not args.real:
+                parser.error("--precision is only valid with --real")
             result = (
                 run_workload_benchmark(
                     args.profile,
@@ -1393,6 +1474,7 @@ def main() -> None:
                     source_count=args.sources,
                     worker_counts=args.worker_count,
                     write=args.apply,
+                    precision=args.precision,
                 )
                 if args.real
                 else run_benchmark(
@@ -1407,7 +1489,10 @@ def main() -> None:
     elif args.command == "maintenance":
         from maintenance import collect_maintenance_plan
 
-        print(json.dumps(collect_maintenance_plan(args.profile), indent=2))
+        result = collect_maintenance_plan(
+            args.profile, expected_commit=args.expected_commit, evidence_paths=_gpu_evidence_paths(args)
+        )
+        print(json.dumps(result, indent=2))
     elif args.command == "evidence":
         from evidence_bundle import (
             export_evidence_bundle,
@@ -1424,9 +1509,19 @@ def main() -> None:
                 candidate_path=args.candidate,
                 workload_path=args.workload,
             )
+        elif args.evidence_command == "compare":
+            from gpu_evidence import compare_gpu_evidence
+
+            result = compare_gpu_evidence(
+                args.expected_commit,
+                _gpu_evidence_paths(args),
+                baseline_path=args.baseline,
+            )
         else:
             result = import_evidence_bundle(args.path, apply=args.yes)
         print(json.dumps(result, indent=2))
+        if args.evidence_command == "compare" and not result["valid"]:
+            raise SystemExit(1)
     elif args.command == "model-validation":
         from model_regression import capture_model_snapshot, compare_model_snapshots
 
@@ -1437,6 +1532,7 @@ def main() -> None:
                 "output_path": args.output,
                 "profile_name": args.profile,
                 "limit": args.limit,
+                "precision": args.precision,
             }
             if args.annotations:
                 keyword_arguments["annotation_path"] = args.annotations
@@ -1473,6 +1569,8 @@ def main() -> None:
         result = build_model_migration_plan(
             baseline_path=args.baseline,
             candidate_paths=candidate_paths,
+            expected_commit=args.expected_commit,
+            evidence_paths=_gpu_evidence_paths(args),
         )
         if args.model_migration_command == "approve":
             if not args.yes:
@@ -1510,6 +1608,53 @@ def main() -> None:
         if port is not None and not 1 <= port <= 65535:
             parser.error("--port must be between 1 and 65535")
         _evaluation_command(args)
+    elif args.command == "stories" and args.stories_command == "quality":
+        from story_review import (
+            DEFAULT_STORY_EXPORT,
+            DEFAULT_STORY_REVIEWS,
+            build_quality_review_report,
+        )
+
+        try:
+            result = build_quality_review_report(
+                args.export or DEFAULT_STORY_EXPORT,
+                short_export_path=args.short_export,
+                reviews_path=args.reviews or DEFAULT_STORY_REVIEWS,
+                language=args.language,
+                issue=args.issue,
+                offset=args.offset,
+                limit=args.limit,
+            )
+        except (OSError, ValueError, EOFError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, indent=2))
+    elif args.command == "stories" and args.stories_command == "context-preview":
+        from story_context_preview import build_context_preview
+        from story_review import DEFAULT_STORY_EXPORT, DEFAULT_STORY_REVIEWS
+
+        if args.report and (args.report.exists() or not args.report.parent.is_dir()):
+            parser.error("--report requires a new file in an existing directory")
+        try:
+            result = build_context_preview(
+                args.export or DEFAULT_STORY_EXPORT,
+                short_export_path=args.short_export,
+                reviews_path=args.reviews or DEFAULT_STORY_REVIEWS,
+                language=args.language,
+                offset=args.offset,
+                limit=args.limit,
+                fetch_limit=args.fetch_limit,
+            )
+            if args.report:
+                with args.report.open("x", encoding="utf-8") as handle:
+                    json.dump(result, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                result = {
+                    **{key: value for key, value in result.items() if key != "previews"},
+                    "report": str(args.report),
+                }
+        except (OSError, ValueError, EOFError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, indent=2))
     elif args.command == "stories":
         from full_source_recovery import (
             export_full_sources,
@@ -1591,9 +1736,9 @@ def main() -> None:
             try:
                 ownership_context = nullcontext(None)
                 if not args.no_workstation_guard:
-                    from workstation_guard import WorkstationLease
+                    from workstation_guard import get_workstation_lease
 
-                    ownership_context = WorkstationLease(
+                    ownership_context = get_workstation_lease(
                         get_hardware_profile("auto").name
                     )
                 with CrawlerRunLock("story-enrichment"), ownership_context as ownership:
@@ -1637,9 +1782,9 @@ def main() -> None:
                 parser.error("--limit must be positive")
             ownership_context = nullcontext(None)
             if not args.no_workstation_guard:
-                from workstation_guard import WorkstationLease
+                from workstation_guard import get_workstation_lease
 
-                ownership_context = WorkstationLease(get_hardware_profile("auto").name)
+                ownership_context = get_workstation_lease(get_hardware_profile("auto").name)
             _shutdown_event = threading.Event()
             _shutdown_signal_count = 0
             try:

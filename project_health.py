@@ -41,6 +41,26 @@ def _git(*arguments: str, root: Path = PROJECT_ROOT) -> str:
 
 def git_health(root: str | Path = PROJECT_ROOT) -> dict:
     project_root = Path(root)
+    if (project_root / "data/handoff.local.json").exists():
+        from workstation_guard import get_workstation_lease
+
+        try:
+            preflight = get_workstation_lease("auto", root=project_root).preflight()
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            preflight = {"ready": False, "errors": [str(exc)]}
+        return {
+            "transport": "folder",
+            "branch": "local-snapshot",
+            "commit": preflight.get("head"),
+            "upstream": None,
+            "ahead": None,
+            "behind": None,
+            "dirty": False,
+            "changed_paths": [],
+            "checkpoint_commit_at": None,
+            "checkpoint_age_hours": None,
+            "local_handoff": preflight,
+        }
     branch = _git("branch", "--show-current", root=project_root) or "detached"
     commit = _git("rev-parse", "HEAD", root=project_root) or "unknown"
     upstream = _git("rev-parse", "--abbrev-ref", "@{upstream}", root=project_root)
@@ -144,16 +164,30 @@ def build_health_checks(payload: dict, full: bool = False) -> list[dict]:
         checks.append(row)
 
     git = payload["git"]
+    worktree_summary = "worktree has local changes" if git["dirty"] else "worktree is clean"
+    upstream_summary = f"ahead={git.get('ahead')}, behind={git.get('behind')}"
+    if git.get("transport") == "folder":
+        local = git["local_handoff"]
+        add(
+            "local_handoff",
+            "pass" if local.get("ready") else "fail",
+            "local snapshot matches shared state" if local.get("ready")
+            else "; ".join(local.get("errors", [])),
+            None if local.get("ready")
+            else "Export local work or receive the latest snapshot into a new directory",
+        )
+        worktree_summary = "Git not required in folder mode"
+        upstream_summary = "Git upstream not required in folder mode"
     add(
         "git_worktree",
         "warning" if git["dirty"] else "pass",
-        "worktree has local changes" if git["dirty"] else "worktree is clean",
+        worktree_summary,
         "Commit or resolve local changes before a workstation handoff" if git["dirty"] else None,
     )
     add(
         "git_upstream",
         "fail" if (git.get("behind") or 0) > 0 else "pass",
-        f"ahead={git.get('ahead')}, behind={git.get('behind')}",
+        upstream_summary,
         "Pull the matching remote branch before continuing" if (git.get("behind") or 0) > 0 else None,
     )
     add(
@@ -177,14 +211,25 @@ def build_health_checks(payload: dict, full: bool = False) -> list[dict]:
     add(
         "database_checkpoint",
         "pass" if database["synchronized"] else "fail",
-        "working database matches the shared archive" if database["synchronized"] else "working database and archive differ",
+        "working database matches the shared archive" if database["synchronized"]
+        else database.get("archive_error") or "working database and archive differ",
         "Create or restore a verified checkpoint" if not database["synchronized"] else None,
     )
+    progress_database = payload.get("progress_database")
+    if progress_database and progress_database["status"] != "current":
+        add(
+            "progress_database",
+            "warning" if progress_database["available"] else "fail",
+            progress_database["detail"],
+            None if progress_database["available"] else "Verify or explicitly restore the checkpoint",
+        )
     progress = payload["progress"]
     add(
         "active_sources",
-        "fail" if int(progress.get("processing", 0)) else "pass",
-        f"{progress.get('processing', 0)} source(s) marked processing",
+        "warning" if progress_database and not progress_database["available"]
+        else "fail" if int(progress.get("processing", 0)) else "pass",
+        "checkpoint not available" if progress_database and not progress_database["available"]
+        else f"{progress.get('processing', 0)} source(s) marked processing",
         "Recover or finish active source leases" if int(progress.get("processing", 0)) else None,
     )
     dependencies = payload["dependencies"]
@@ -299,7 +344,7 @@ def collect_story_storage_health(stories_dir: str | Path = STORIES_DIR) -> tuple
 
 def collect_project_health(profile_name: str = "auto", full: bool = False) -> dict:
     profile = get_hardware_profile(profile_name)
-    tracker = ProgressTracker()
+    tracker = ProgressTracker(read_only=True)
     signature = build_filter_signature()
     filters = tracker.get_filter_signature_summary(signature)
     plan = build_audit_plan(signature, per_crawl=2, tracker=tracker)
@@ -314,6 +359,7 @@ def collect_project_health(profile_name: str = "auto", full: bool = False) -> di
         "runtime": runtime_health(profile.name),
         "database": database_sync_status(),
         "progress": tracker.get_summary(),
+        "progress_database": tracker.database_status,
         "filters": filters,
         "evaluation": evaluation,
         "evaluation_plan": evaluation_plan(),
@@ -333,7 +379,6 @@ def collect_project_health(profile_name: str = "auto", full: bool = False) -> di
     payload["model_migration"] = build_model_migration_plan(
         evaluation=evaluation,
         filters=filters,
-        metrics=metrics,
         dependencies=dependency_profiles,
     )
     if full:

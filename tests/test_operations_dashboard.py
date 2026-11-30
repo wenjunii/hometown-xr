@@ -3,6 +3,10 @@ from operations_dashboard import _CSS, _HTML, collect_operations_status
 
 
 class _Tracker:
+    def __init__(self, *, read_only):
+        assert read_only
+        self.database_status = {"status": "current", "available": True, "detail": "read-only"}
+
     def get_summary(self):
         return {
             "total_files": 100,
@@ -58,7 +62,13 @@ def test_operations_status_is_read_only_and_dashboard_is_responsive(monkeypatch)
     monkeypatch.setattr(
         operations_dashboard,
         "collect_maintenance_plan",
-        lambda profile: {"actions": [{"priority": 1, "area": "crawl"}]},
+        lambda profile, **settings: {
+            "actions": [{"priority": 1, "area": "crawl"}],
+            "model_migration": {
+                "expected_commit": settings["expected_commit"],
+                "verified_profiles": [],
+            },
+        },
     )
     monkeypatch.setattr(operations_dashboard, "compare_profiles", lambda: {"profiles": {}})
     monkeypatch.setattr(operations_dashboard, "latest_metrics", lambda: {})
@@ -71,8 +81,15 @@ def test_operations_status_is_read_only_and_dashboard_is_responsive(monkeypatch)
 
     result = collect_operations_status("3080", cache_seconds=0)
     assert result["read_only"]
+    assert result["progress_database"]["available"]
     assert result["crawl"]["completion_pct"] == 60.0
     assert result["crawl"]["failure_categories"] == {"http_503": 3}
     assert "data-panel=\"evidence\"" in _HTML
     assert "src=\"/status.js\"" in _HTML
     assert "@media(max-width:760px)" in _CSS
+    assert "Pinned verification" in _HTML
+
+    pin = "a" * 40
+    pinned = collect_operations_status("3080", expected_commit=pin)
+    assert pinned["migration"]["expected_commit"] == pin
+    assert collect_operations_status("3080")["migration"]["expected_commit"] is None
