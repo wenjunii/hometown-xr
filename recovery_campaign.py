@@ -39,7 +39,7 @@ def build_recovery_plan(
     tracker: ProgressTracker | None = None,
     filter_signature: str | None = None,
 ) -> dict:
-    tracker = tracker or ProgressTracker()
+    tracker = tracker or ProgressTracker(read_only=True)
     selected = tracker.select_failed_sources(categories, per_category)
     counts = Counter(str(row["failure_category"]) for row in selected)
     sources = [
@@ -66,6 +66,7 @@ def build_recovery_plan(
             "selection_sha256": selection_digest,
         },
         "total_sources": len(sources),
+        "progress_database": tracker.database_status,
         "sources_by_category": dict(sorted(counts.items())),
         "preserves_historical_state": True,
         "sources": sources,

@@ -49,7 +49,9 @@ def test_plan_keeps_model_migration_blocked_without_evidence():
 
     assert result["read_only"]
     assert not result["model_migration"]["ready"]
-    assert result["model_migration"]["missing_profiles"] == ["4090", "5090"]
+    assert result["model_migration"]["missing_profiles"] == ["3080", "4090", "5090"]
+    assert result["model_migration"]["measured_profiles"] == ["3080"]
+    assert result["model_migration"]["verified_profiles"] == []
     assert "human evaluation" in result["model_migration"]["blockers"][0]
     assert not result["evaluation"]["automatic_labeling_allowed"]
     assert result["crawl"]["failure_waves"][0]["bounded_reset_limit"] == 1
@@ -83,3 +85,51 @@ def test_plan_reports_ready_when_no_work_or_validation_gaps_remain():
     assert result["status"] == "ready"
     assert result["actions"] == []
     assert not result["model_migration"]["required"]
+
+
+def test_measurements_do_not_verify_migration_without_pinned_bundles():
+    result = _plan(
+        evaluation={"ready": True},
+        filters={"completed": 60, "current": 60, "unknown": 0, "stale": 0},
+        metrics={"profiles": {"3080": {}, "4090": {}, "5090": {}}},
+    )["model_migration"]
+    assert result["measured_profiles"] == ["3080", "4090", "5090"]
+    assert result["verified_profiles"] == []
+    assert result["missing_profiles"] == result["measured_profiles"]
+    assert not result["ready"]
+
+
+def test_strict_migration_evidence_requires_matching_filter_and_runtime():
+    pin = "a" * 40
+    signature = "b" * 64
+    profiles = {
+        name: {
+            "present": True, "valid": True, "runtime_commit": pin, "filter_signature": signature,
+        }
+        for name in ("3080", "4090", "5090")
+    }
+    migration = {
+        "ready": True,
+        "blockers": [],
+        "gpu_evidence": {"expected_commit": pin, "profiles": profiles},
+    }
+    filters = {"completed": 60, "current": 60, "current_signature": signature}
+    result = _plan(evaluation={"ready": True}, filters=filters, migration=migration)
+    assert result["model_migration"]["ready"]
+    assert result["model_migration"]["verified_profiles"] == ["3080", "4090", "5090"]
+
+    profiles["4090"]["runtime_commit"] = "c" * 40
+    profiles["5090"]["filter_signature"] = "d" * 64
+    result = _plan(evaluation={"ready": True}, filters=filters, migration=migration)
+    assert not result["model_migration"]["ready"]
+    assert result["model_migration"]["verified_profiles"] == ["3080"]
+
+
+def test_missing_checkpoint_is_not_treated_as_an_empty_healthy_crawl():
+    result = _plan(progress_database={
+        "status": "missing", "available": False, "detail": "no restore was attempted",
+    })
+    assert result["status"] == "action_required"
+    assert result["actions"][0]["area"] == "checkpoint"
+    assert "crawl" not in {row["area"] for row in result["actions"]}
+    assert "filters" not in {row["area"] for row in result["actions"]}

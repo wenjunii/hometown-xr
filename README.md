@@ -647,10 +647,13 @@ Open the unified local dashboard on the active workstation:
 .\scripts\operations.ps1 -Action serve -Profile 3080 -OpenBrowser
 ```
 
-The dashboard binds to `127.0.0.1:8770`, is read-only, and refreshes crawl,
-failure, evaluation, story, Git, and GPU-evidence state every 30 seconds. It
-does not start workers, reset failures, assign labels, or change checkpoints.
-Use another `-Port` if 8770 is occupied.
+The dashboard binds to `127.0.0.1:8770` and refreshes crawl, failure,
+evaluation, story, Git, and GPU-evidence state every 30 seconds. It does not
+start workers, reset failures, or assign labels. Status, health, and planning
+read SQLite without creating, restoring, or migrating the local checkpoint.
+An older schema is shown as legacy; a missing or unreadable checkpoint is
+shown as unavailable rather than as an empty completed crawl. Restore only
+as a separate, deliberate operation. Use another `-Port` if 8770 is occupied.
 
 Real workload and model evidence is produced locally, stripped of host names,
 absolute paths, source paragraphs, and credentials, then validated before it
@@ -687,14 +690,17 @@ $Bundles = @{
     Evidence5090 = 'C:\HometownXR\evidence\profile-evidence-5090.json'
 }
 .\scripts\evidence.ps1 -Action compare @Bundles
+.\scripts\maintenance.ps1 -Profile 3080 @Bundles
+.\scripts\operations.ps1 -Action status -Profile 3080 @Bundles
 ```
 
 Omit an evidence path only to use that profile's local checkpoint bundle.
 In a code-only checkout without a local `.venv`, add
-`-PythonExecutable $CandidatePython` to the compare command, where
-`$CandidatePython` is the full path to the Python executable in an existing
-Python 3.11/3.12 project environment with the required dependencies. Neither
-compare nor story quality needs a new GPU install.
+`-PythonExecutable $CandidatePython` to the compare, maintenance, or
+operations command, where `$CandidatePython` is the full path to the Python
+executable in an existing Python 3.11/3.12 project environment with the
+required dependencies. The scripts use the checkout's own files, not the
+checkpoint alongside the borrowed environment. There is no new GPU install.
 
 Comparison verifies every bundle and component pin, the filter signature,
 model identity and library versions, the 400-sample CUDA FP16 comparisons,
@@ -703,6 +709,10 @@ seven-worker benchmark per GPU. A missing or mismatched bundle makes the
 command exit nonzero, with per-profile reasons. Small score differences are
 allowed within the existing limits; output digests must agree. This command
 does not write checkpoints, evidence imports, or approval.
+Operations and maintenance accept the same runtime pin and bundle paths.
+Their run metrics are diagnostic; only the strict comparison for the intended
+runtime and current filter counts toward verified GPU readiness. No pin or
+missing bundles leave verification incomplete.
 
 Use a recovery campaign before manually resetting recurring source failures:
 
@@ -973,6 +983,28 @@ minimums, flags gaps of five or more omitted paragraphs, and surfaces likely
 boilerplate, non-story content, and unconfirmed match correspondence. Flags
 are triage, not judgments. The command never re-extracts, rewrites, removes,
 or labels anything. The report can contain original source text; keep it local.
+
+For a small context-recovery pilot, preview candidates before considering any
+changes to the saved excerpts:
+
+```powershell
+.\scripts\stories.ps1 -Action context-preview -Limit 35
+.\scripts\stories.ps1 -Action context-preview -Limit 35 -FetchLimit 5 `
+  -Report 'C:\Private\hometown-context-preview.json'
+```
+
+The first command only builds the short-context queue. The second checks up
+to five exact Common Crawl captures, sampling different crawls first. It
+requires the original URL and capture timestamp, and exactly one occurrence
+of the full accepted passage after extraction normalization. The proposed
+window keeps whole adjoining source paragraphs as extracted, including any
+original paragraph breaks within that match. It never selects a different
+date or similar-looking passage. Unavailable, ambiguous, or still-short
+captures stay unresolved. The report is private and review-only: it does not
+replace stories, change filters, or count as human evaluation.
+The `-Report` path must be a new file in an existing directory. Use
+`-PythonExecutable`, `-Export`, and `-Reviews` as above to preview saved exports
+from a separate code checkout.
 
 Build the deterministic review ranking with:
 

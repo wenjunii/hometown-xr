@@ -80,6 +80,7 @@ py-modules = [
     "signatures",
     "story_reconstruction",
     "story_context",
+    "story_context_preview",
     "story_control",
     "story_curation",
     "story_enrichment",
