@@ -1217,3 +1217,5 @@ MIT. See [LICENSE](LICENSE). Common Crawl data remains subject to the
 - [wenjunii/voice-to-visual-sdtd](https://github.com/wenjunii/voice-to-visual-sdtd)
 - [wenjunii/colab-sd](https://github.com/wenjunii/colab-sd)
 - [wenjunii/gpu-unlock](https://github.com/wenjunii/gpu-unlock)
+- [wenjunii/colab-gpu-studio](https://github.com/wenjunii/colab-gpu-studio)
+- [wenjunii/ai-media-tools](https://github.com/wenjunii/ai-media-tools)
