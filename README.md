@@ -73,8 +73,8 @@ Run the same guard at any time:
 The default scans tracked and non-ignored worktree files without printing
 secret values. Use `-Scope staged` to inspect exactly what is staged or
 `-Scope tracked` to inspect repository files. GitHub Actions repeats the tracked
-scan on every push and pull request. Keep credentials outside this repository;
-the scanner is a final guard, not a password manager.
+scan on pull requests, pushes to `main`, and manual CI runs. Keep credentials
+outside this repository; the scanner is a final guard, not a password manager.
 
 Before switching machines:
 
@@ -1038,6 +1038,11 @@ Run the dependency contract and advisory gate with:
 .\scripts\dependency-audit.ps1
 ```
 
+The script runs the advisory audit even if the profile contract fails, then
+reports any failures together and returns an error if either check failed.
+Run `.\scripts\test.ps1` separately for code checks; a dependency policy failure
+does not change those results.
+
 The exception review date is a deadline for migration work, not a claim that the
 listed advisories are harmless.
 
@@ -1134,10 +1139,14 @@ multilingual filtering, real WET parsing, spawned Windows-compatible
 orchestration, representative sampling weights, tuning/holdout isolation,
 audit-gated signature adoption, cross-PC ownership races, guided campaigns,
 pipeline starvation telemetry, model-migration gates, real-workload recommendations,
-canonical/provenance deduplication, and Parquet export. GitHub
-Actions validates dependency-profile pins and the dated vulnerability policy,
-then runs lint, tests, compilation, CLI smoke checks, and PowerShell parsing on
-both Windows and Ubuntu without downloading GPU models or Git LFS data.
+canonical/provenance deduplication, and Parquet export. GitHub Actions runs
+lint, tests, compilation, and CLI smoke checks on Windows and Ubuntu, plus
+PowerShell parsing on Windows, without downloading GPU models or Git LFS
+data. CI cancels superseded runs for the same pull request or branch.
+
+Separate dependency policy jobs validate the profile locks on both runners.
+The Ubuntu job also runs the advisory audit, even when the profile contract
+fails. A policy failure still fails CI, but it does not hide the test results.
 
 ### Dependency Updates
 
