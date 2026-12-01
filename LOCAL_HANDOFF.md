@@ -28,6 +28,12 @@ store: its benchmark checkpoint is test data, not the latest research state.
 Return only the sanitized evidence bundles. A documentation-only GitHub update
 does not require rebuilding the unchanged production-data snapshot.
 
+For a separate [code review ZIP](README.md#prepare-a-code-review-zip), use
+`scripts/review-kit.ps1` with full commit IDs from a local Git checkout.
+The ZIP and its checksum report are not a data snapshot, an import receipt,
+or a deployment approval. Do not use draft dependency locks from a review
+kit to replace an existing runtime.
+
 ## Before Switching
 
 Stop crawlers, enrichment, recovery jobs, and both human-review workbenches on
