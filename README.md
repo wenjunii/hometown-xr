@@ -112,6 +112,36 @@ or use [draft #66](https://github.com/wenjunii/hometown-xr/pull/66) as an update
 to the validated environment. See the [handoff guide](LOCAL_HANDOFF.md#prepare-without-transferring)
 for readiness and ownership checks.
 
+## Prepare A Code Review ZIP
+
+To combine already committed updates for later review, use Git and Python
+3.10+ in the maintained checkout. The builder uses local Git objects only,
+so it does not need the backup drive, a GPU environment, or GitHub access.
+Supply full commit IDs for the reviewed version and any earlier updates it
+must include. Choose a new ZIP in an existing private folder outside the
+checkout and the snapshot store:
+
+```powershell
+$Commit = '<full reviewed commit ID>'
+$Earlier = @('<full commit ID for an earlier update>')
+$Zip = 'C:\Private\hometown-review-only.zip'
+.\scripts\review-kit.ps1 -Commit $Commit -RequireAncestor $Earlier -Archive $Zip
+```
+
+Omit `-RequireAncestor` when reviewing just one version. If a required commit
+is missing or not an ancestor, the script stops without creating a ZIP.
+The package contains supported source files, scripts, tests, and repository
+configuration. It excludes the working tree, Git history, project data,
+private evidence, and local environments. Every selected file is checked
+against its Git blob and scanned for known credential patterns. Existing
+ZIPs are never overwritten.
+
+Keep the JSON report's code SHA-256 separately. Compare it with
+`(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash` on the receiving
+PC before opening the ZIP in a new review directory. The archive is
+**review-only**: it does not verify a data snapshot or approve a runtime,
+and it must not replace an existing project or environment.
+
 ## Local-First Quick Start
 
 GitHub is optional for workstation handoffs. Use a shared folder or external
