@@ -3,6 +3,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Collect both native exit codes even if the caller opts into native errors.
+$PSNativeCommandUseErrorActionPreference = $false
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $Python)) {
@@ -12,12 +14,19 @@ if (-not (Test-Path -LiteralPath $Python)) {
 Push-Location $Root
 try {
     & $Python (Join-Path $Root "dependency_profiles.py") --check
-    if ($LASTEXITCODE -ne 0) {
-        throw "Dependency profile validation failed with exit code $LASTEXITCODE."
-    }
+    $ProfileExit = $LASTEXITCODE
     & $Python (Join-Path $Root "dependency_audit.py") --requirements $Requirements
-    if ($LASTEXITCODE -ne 0) {
-        throw "Dependency vulnerability policy failed with exit code $LASTEXITCODE."
+    $AuditExit = $LASTEXITCODE
+
+    $Failures = @()
+    if ($ProfileExit -ne 0) {
+        $Failures += "Dependency profile validation failed with exit code $ProfileExit."
+    }
+    if ($AuditExit -ne 0) {
+        $Failures += "Dependency vulnerability policy failed with exit code $AuditExit."
+    }
+    if ($Failures.Count) {
+        throw ($Failures -join " ")
     }
 }
 finally {

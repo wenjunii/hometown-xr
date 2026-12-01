@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -75,9 +81,33 @@ jobs:
               throw "PowerShell parse failed: $($_.FullName)"
             }
           }
+
+  dependency-policy:
+    name: Dependency policy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            tools: tomli pip-audit
+          - os: windows-latest
+            tools: tomli
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - name: Credential scan
+        run: python credential_guard.py --scope tracked
+      - name: Install dependency check tools
+        id: tools
+        run: python -m pip install --constraint requirements-test.txt ${{ matrix.tools }}
       - name: Dependency profile contract
-        if: ${{ !cancelled() }}
         run: python dependency_profiles.py --check
+      # A failed profile contract must not hide the advisory audit.
       - name: Dependency vulnerability policy
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.tools.outcome == 'success' }}
         run: python dependency_audit.py --requirements requirements.txt
