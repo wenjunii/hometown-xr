@@ -1038,6 +1038,11 @@ Run the dependency contract and advisory gate with:
 .\scripts\dependency-audit.ps1
 ```
 
+The script runs the advisory audit even if the profile contract fails, then
+reports any failures together and returns an error if either check failed.
+Run `.\scripts\test.ps1` separately for code checks; a dependency policy failure
+does not change those results.
+
 The exception review date is a deadline for migration work, not a claim that the
 listed advisories are harmless.
 
