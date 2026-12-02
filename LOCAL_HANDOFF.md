@@ -30,9 +30,11 @@ does not require rebuilding the unchanged production-data snapshot.
 
 For a separate [code review ZIP](README.md#prepare-a-code-review-zip), use
 `scripts/review-kit.ps1` with full commit IDs from a local Git checkout.
-The ZIP and its checksum report are not a data snapshot, an import receipt,
-or a deployment approval. Do not use draft dependency locks from a review
-kit to replace an existing runtime.
+Before opening a received ZIP, use the [offline verification command](README.md#verify-a-review-zip-offline)
+with the separately trusted commit and code SHA-256. The ZIP and its checksum
+report are not a data snapshot, an import receipt, or a deployment approval.
+Do not use draft dependency locks from a review kit to replace an existing
+runtime.
 
 ## Before Switching
 

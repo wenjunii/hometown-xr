@@ -1,4 +1,4 @@
-"""Build an offline, review-only code ZIP from pinned local Git objects."""
+"""Build and verify offline, review-only code ZIPs pinned to exact commits."""
 
 from __future__ import annotations
 
@@ -8,14 +8,17 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 from credential_guard import is_sensitive_path, scan_content
 
 MAX_CODE_FILES = 1000
 MAX_CODE_BYTES = 16 * 1024**2
+MAX_ZIP_BYTES = MAX_CODE_BYTES + 2 * 1024**2
 _ROOT_FILES = {
     ".gitattributes", ".gitignore", "AGENTS.md", "HANDOFF.md", "LICENSE",
     "LOCAL_HANDOFF.md", "README.md", "pyproject.toml",
@@ -40,10 +43,15 @@ def _git(root: Path, *arguments: str, request: bytes = b"") -> bytes:
         raise ValueError(f"Git {arguments[0]} failed; verify the pinned objects are available locally") from None
 
 
-def _commit(root: Path, value: str, length: int) -> str:
+def _commit_id(value: str, lengths: tuple[int, ...] = (40, 64)) -> str:
     value = value.lower()
-    if len(value) != length or not re.fullmatch(r"[0-9a-f]+", value):
+    if len(value) not in lengths or not re.fullmatch(r"[0-9a-f]+", value):
         raise ValueError("a full Git commit ID is required, not a branch, tag, or abbreviation")
+    return value
+
+
+def _commit(root: Path, value: str, length: int) -> str:
+    value = _commit_id(value, (length,))
     if _git(root, "cat-file", "-t", value).strip() != b"commit":
         raise ValueError("the pinned object is not a Git commit")
     return value
@@ -66,6 +74,28 @@ def _selected(name: str) -> bool:
     return len(parts) == 3 and parts[:2] == (".github", "workflows") and path.suffix in {".yml", ".yaml"}
 
 
+def _safe_path(name: str) -> bool:
+    return bool(
+        re.fullmatch(r"[A-Za-z0-9._/-]+", name) and not is_sensitive_path(name)
+        and all(
+            part not in {"", ".", ".."} and not part.endswith(".")
+            and not _WINDOWS_RESERVED.fullmatch(part)
+            for part in name.split("/")
+        )
+    )
+
+
+def _check_code(name: str, content: bytes) -> None:
+    if b"\0" in content or content.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        raise ValueError(f"non-source payload in review archive: {name}")
+    if findings := scan_content(name, content):
+        raise ValueError(f"credential scan blocked {name} [{findings[0].rule}]")
+
+
+def _zip_prefix(commit: str) -> str:
+    return f"hometown-xr-{commit[:8]}-review-only/"
+
+
 def _inventory(root: Path, commit: str) -> dict[str, tuple[str, str, int]]:
     entries = {}
     seen = set()
@@ -79,13 +109,8 @@ def _inventory(root: Path, commit: str) -> dict[str, tuple[str, str, int]]:
             continue
         mode, kind, oid, raw_size = metadata.decode("ascii").split()
         if (
-            mode not in {"100644", "100755"} or kind != "blob" or is_sensitive_path(name)
-            or not re.fullmatch(r"[A-Za-z0-9._/-]+", name)
-            or any(
-                part in {"", ".", ".."} or part.endswith(".") or _WINDOWS_RESERVED.fullmatch(part)
-                for part in name.split("/")
-            )
-            or name.casefold() in seen
+            mode not in {"100644", "100755"} or kind != "blob"
+            or not _safe_path(name) or name.casefold() in seen
         ):
             raise ValueError(f"unsafe or colliding review archive path: {name}")
         size = int(raw_size)
@@ -114,11 +139,8 @@ def _build_zip(root: Path, commit: str, object_format: str, entries: dict) -> by
             header = f"blob {size}\0".encode("ascii")
             if objects.read(1) != b"\n" or hashlib.new(object_format, header + content).hexdigest() != oid:
                 raise ValueError(f"Git blob could not be verified: {name}")
-            if b"\0" in content or content.startswith(b"version https://git-lfs.github.com/spec/v1"):
-                raise ValueError(f"non-source payload in review archive: {name}")
-            if findings := scan_content(name, content):
-                raise ValueError(f"credential scan blocked {name} [{findings[0].rule}]")
-            member = zipfile.ZipInfo(f"hometown-xr-{commit[:8]}-review-only/{name}")
+            _check_code(name, content)
+            member = zipfile.ZipInfo(_zip_prefix(commit) + name)
             member.create_system = 3
             member.external_attr = int(mode, 8) << 16
             archive.writestr(member, content, compress_type=zipfile.ZIP_DEFLATED)
@@ -188,17 +210,117 @@ def build_review_kit(
     }
 
 
+def _verify_entries(archive: zipfile.ZipFile, commit: str) -> int:
+    if archive.comment != commit.encode("ascii"):
+        raise ValueError("recorded commit does not match the expected commit")
+    entries = archive.infolist()
+    if len(entries) > MAX_CODE_FILES * 2:
+        raise ValueError("review ZIP has too many entries")
+
+    prefix = _zip_prefix(commit)
+    files = {}
+    directories = set()
+    seen = set()
+    total = 0
+    for member in entries:
+        is_dir = member.is_dir()
+        member_type = stat.S_IFMT(member.external_attr >> 16)
+        expected_type = stat.S_IFDIR if is_dir else stat.S_IFREG
+        if (
+            not member.filename.startswith(prefix) or member.orig_filename != member.filename
+            or member_type not in {0, expected_type} or member.external_attr & 0x400
+            or (not is_dir and member.external_attr & 0x10)
+            or member.flag_bits & 1
+            or member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+        ):
+            raise ValueError("review ZIP has an unsafe or unsupported entry")
+        name = member.filename[len(prefix):]
+        if is_dir:
+            name = name.removesuffix("/")
+        key = name.casefold()
+        if key in seen or (member.filename != prefix and not _safe_path(name)):
+            raise ValueError("review ZIP has an unsafe or colliding path")
+        seen.add(key)
+        if is_dir:
+            if member.file_size:
+                raise ValueError("review ZIP directory contains data")
+            directories.add(name)
+        elif not _selected(name):
+            raise ValueError("review ZIP contains a path outside the code-only allowlist")
+        else:
+            files[name] = member
+            total += member.file_size
+            if len(files) > MAX_CODE_FILES or total > MAX_CODE_BYTES:
+                raise ValueError("review ZIP exceeds the code-only size limit")
+    parents = {p.as_posix() for name in files for p in PurePosixPath(name).parents}
+    if not files or not directories <= parents | {""}:
+        raise ValueError("review ZIP contains no code or unexpected directories")
+
+    # Reading by ZipInfo checks the member headers and CRC without extracting.
+    for member in entries:
+        payload = archive.read(member)
+        if len(payload) != member.file_size:
+            raise ValueError("review ZIP member length is invalid")
+        if not member.is_dir():
+            _check_code(member.filename[len(prefix):], payload)
+    return len(files)
+
+
+def verify_review_kit(path: Path, commit: str, expected_sha256: str) -> dict:
+    """Check a ZIP against trusted pins without using Git or writing files."""
+    commit = _commit_id(commit)
+    expected_sha256 = expected_sha256.lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise ValueError("a full expected SHA-256 is required")
+    path = path.expanduser()
+    if not path.is_file():
+        raise ValueError("provide an existing review ZIP file")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_ZIP_BYTES + 1)
+    if len(data) > MAX_ZIP_BYTES:
+        raise ValueError("review ZIP exceeds the archive size limit")
+    sha256 = hashlib.sha256(data).hexdigest()
+    if sha256 != expected_sha256:
+        raise ValueError("review ZIP checksum does not match the expected SHA-256")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            files = _verify_entries(archive, commit)
+    except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error):
+        raise ValueError("invalid or corrupt review ZIP") from None
+    return {
+        "schema_version": 1,
+        "kind": "hometown-xr-code-review-zip-verification",
+        "review_only": True,
+        "verified": True,
+        "commit": commit,
+        "archive": path.name,
+        "files": files,
+        "bytes": len(data),
+        "sha256": sha256,
+        "contains_project_data": False,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--commit", required=True, help="Full local Git commit ID")
-    parser.add_argument("--archive", required=True, type=Path, help="New absolute ZIP path")
+    parser.add_argument("--action", choices=("build", "verify"), default="build")
+    parser.add_argument("--commit", required=True, help="Full expected Git commit ID")
+    parser.add_argument("--archive", required=True, type=Path, help="Review ZIP path")
     parser.add_argument("--require-ancestor", action="append", default=[])
+    parser.add_argument("--expected-sha256", help="Trusted code ZIP checksum for verification")
     args = parser.parse_args()
     try:
-        report = build_review_kit(
-            Path(__file__).resolve().parent, args.commit, args.archive,
-            require_ancestors=tuple(args.require_ancestor),
-        )
+        if args.action == "verify":
+            if args.expected_sha256 is None or args.require_ancestor:
+                parser.error("verify requires --expected-sha256 and does not accept --require-ancestor")
+            report = verify_review_kit(args.archive, args.commit, args.expected_sha256)
+        else:
+            if args.expected_sha256 is not None:
+                parser.error("--expected-sha256 is valid only for verify")
+            report = build_review_kit(
+                Path(__file__).resolve().parent, args.commit, args.archive,
+                require_ancestors=tuple(args.require_ancestor),
+            )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print(json.dumps(report, indent=2))

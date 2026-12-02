@@ -1,12 +1,13 @@
 import hashlib
 import shutil
+import stat
 import subprocess
 import zipfile
 
 import pytest
 
 import review_kit
-from review_kit import build_review_kit
+from review_kit import build_review_kit, verify_review_kit
 
 
 def git(root, *args, request=b""):
@@ -130,3 +131,93 @@ def test_code_zip_refuses_links_and_large_inputs(history, tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="unsafe or colliding review archive path"):
         build_review_kit(root, linked, output)
     assert not output.exists()
+
+
+def test_verify_built_zip_without_git(history, tmp_path, monkeypatch):
+    root, _, commit = history
+    path = tmp_path / "review.zip"
+    built = build_review_kit(root, commit, path)
+    original = path.read_bytes()
+
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("offline verification used Git")
+
+    monkeypatch.setattr(review_kit, "_git", unexpected_git)
+    report = verify_review_kit(path, commit.upper(), built["sha256"].upper())
+    assert report["verified"] and report["review_only"]
+    assert report["commit"] == commit
+    assert report["files"] == built["files"]
+    assert path.read_bytes() == original
+    assert {entry.name for entry in tmp_path.iterdir()} == {"source", "review.zip"}
+
+
+PIN = "a" * 40
+PREFIX = f"hometown-xr-{PIN[:8]}-review-only/"
+
+
+def _fixture_zip(tmp_path, members):
+    path = tmp_path / "review.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.comment = PIN.encode("ascii")
+        for name, content in members:
+            archive.writestr(PREFIX + name if isinstance(name, str) else name, content)
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_verify_legacy_directory_entries_and_pins(tmp_path):
+    path, sha = _fixture_zip(tmp_path, [
+        ("", b""), ("scripts/", b""), ("scripts/tool.ps1", b"Write-Output 'ok'\n"),
+    ])
+    assert verify_review_kit(path, PIN, sha)["files"] == 1
+    with pytest.raises(ValueError, match="checksum"):
+        verify_review_kit(path, PIN, "b" * 64)
+    with pytest.raises(ValueError, match="expected commit"):
+        verify_review_kit(path, "a" * 8 + "b" * 32, sha)
+    with pytest.raises(ValueError, match="full Git commit"):
+        verify_review_kit(path, PIN[:8], sha)
+    with pytest.raises(ValueError, match="full expected SHA-256"):
+        verify_review_kit(path, PIN, sha[:12])
+
+
+@pytest.mark.parametrize("name, reason", [
+    ("data/report.json", "outside the code-only allowlist"),
+    ("../README.md", "unsafe or colliding path"),
+    ("README.md/../tool.py", "unsafe or colliding path"),
+    ("unused/", "unexpected directories"),
+    ("readme.py", "unsafe or colliding path"),
+])
+def test_verify_rejects_unexpected_and_colliding_members(tmp_path, name, reason):
+    members = [("Readme.py", b"# fixture\n"), (name, b"" if name.endswith("/") else b"# fixture\n")]
+    path, sha = _fixture_zip(tmp_path, members)
+    with pytest.raises(ValueError, match=reason):
+        verify_review_kit(path, PIN, sha)
+
+
+def test_verify_rejects_links_and_credential_patterns(tmp_path):
+    link = zipfile.ZipInfo(PREFIX + "scripts/link.ps1")
+    link.create_system = 3
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    path, sha = _fixture_zip(tmp_path, [(link, b"../../other")])
+    with pytest.raises(ValueError, match="unsafe or unsupported entry"):
+        verify_review_kit(path, PIN, sha)
+    path, sha = _fixture_zip(tmp_path, [("README.md", b"-----BEGIN " + b"PRIVATE KEY-----\n")])
+    with pytest.raises(ValueError, match="credential scan blocked"):
+        verify_review_kit(path, PIN, sha)
+
+
+def test_verify_enforces_budgets_and_checks_crc(tmp_path, monkeypatch):
+    payload = b"EXACT FIXTURE TO BECOME CORRUPTED\n"
+    path, sha = _fixture_zip(tmp_path, [("README.md", payload)])
+    with monkeypatch.context() as patch:
+        patch.setattr(review_kit, "MAX_ZIP_BYTES", 1)
+        with pytest.raises(ValueError, match="archive size limit"):
+            verify_review_kit(path, PIN, sha)
+    with monkeypatch.context() as patch:
+        patch.setattr(review_kit, "MAX_CODE_BYTES", 1)
+        with pytest.raises(ValueError, match="code-only size limit"):
+            verify_review_kit(path, PIN, sha)
+    corrupted = path.read_bytes().replace(payload, b"X" + payload[1:], 1)
+    assert hashlib.sha256(corrupted).hexdigest() != sha
+    path.write_bytes(corrupted)
+    with pytest.raises(ValueError, match="invalid or corrupt review ZIP"):
+        verify_review_kit(path, PIN, hashlib.sha256(corrupted).hexdigest())

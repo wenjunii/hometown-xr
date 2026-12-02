@@ -1,18 +1,34 @@
 <#
 .SYNOPSIS
-Build a verified, review-only code ZIP without exporting a data snapshot.
+Build or verify a review-only code ZIP without transferring research data.
 .EXAMPLE
 .\scripts\review-kit.ps1 -Commit $Commit -Archive C:\Private\hometown-review-only.zip
+.EXAMPLE
+.\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
+
+Verify a transferred code ZIP from a trusted copy of this script. The
+verification mode does not need Git and does not extract any files.
 #>
 param(
     [Parameter(Mandatory)]
     [string]$Commit,
     [Parameter(Mandatory)]
     [string]$Archive,
-    [string[]]$RequireAncestor = @()
+    [string[]]$RequireAncestor = @(),
+    [ValidateSet("build", "verify")]
+    [string]$Action = "build",
+    [string]$ExpectedSha256
 )
 
 $ErrorActionPreference = "Stop"
+if ($Action -eq "verify") {
+    if (-not $ExpectedSha256 -or $RequireAncestor.Count) {
+        throw "Verify requires ExpectedSha256 and does not accept RequireAncestor."
+    }
+}
+elseif ($PSBoundParameters.ContainsKey("ExpectedSha256")) {
+    throw "ExpectedSha256 is valid only for verify."
+}
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $Prefix = @()
@@ -25,10 +41,14 @@ if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
         $Python = "python"
     }
     else {
-        throw "Python 3.10+ and Git are required; no GPU environment is needed."
+        throw "Python 3.10+ is required. Git is needed only to build a code ZIP."
     }
 }
-$Arguments = @("-B", (Join-Path $Root "review_kit.py"), "--commit", $Commit, "--archive", $Archive)
+$Arguments = @(
+    "-B", (Join-Path $Root "review_kit.py"), "--action", $Action.ToLowerInvariant(),
+    "--commit", $Commit, "--archive", $Archive
+)
+if ($ExpectedSha256) { $Arguments += @("--expected-sha256", $ExpectedSha256) }
 foreach ($Ancestor in $RequireAncestor) {
     $Arguments += @("--require-ancestor", $Ancestor)
 }
