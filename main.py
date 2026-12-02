@@ -1125,6 +1125,12 @@ def main() -> None:
     context_preview.add_argument("--offset", type=int, default=0)
     context_preview.add_argument("--limit", type=int, default=35)
     context_preview.add_argument("--fetch-limit", type=int, default=0, help="exact archive fetches (0-10)")
+    context_preview.add_argument(
+        "--fetch-story-id", action="append", default=[], help="fetch only this queued story ID"
+    )
+    context_preview.add_argument(
+        "--fallback-limit", type=int, default=0, help="recorded WET scans after unavailable captures (0-2)"
+    )
     context_preview.add_argument("--report", type=Path, help="new private JSON report path")
     stories_subparsers.add_parser(
         "verify",
@@ -1643,6 +1649,8 @@ def main() -> None:
                 offset=args.offset,
                 limit=args.limit,
                 fetch_limit=args.fetch_limit,
+                fetch_story_ids=tuple(args.fetch_story_id),
+                fallback_limit=args.fallback_limit,
             )
             if args.report:
                 with args.report.open("x", encoding="utf-8") as handle:
