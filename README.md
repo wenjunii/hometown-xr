@@ -136,11 +136,28 @@ private evidence, and local environments. Every selected file is checked
 against its Git blob and scanned for known credential patterns. Existing
 ZIPs are never overwritten.
 
-Keep the JSON report's code SHA-256 separately. Compare it with
-`(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash` on the receiving
-PC before opening the ZIP in a new review directory. The archive is
-**review-only**: it does not verify a data snapshot or approve a runtime,
-and it must not replace an existing project or environment.
+### Verify A Review ZIP Offline
+
+Keep the full commit and SHA-256 from the sender's trusted preparation
+record separately from the ZIP. On the receiving PC, use an already trusted
+copy of the script:
+
+```powershell
+$Commit = '<full commit from the trusted record>'
+$TrustedHash = '<64 hexadecimal SHA-256 digits from the trusted record>'
+$Zip = 'C:\Private\hometown-review-only.zip'
+.\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
+```
+
+Verification uses Python without Git or network access. It compares the
+checksum and recorded commit, checks the code-only paths and member CRCs,
+and writes no files. Do not take the expected values from an untrusted
+archive. Without a trusted copy of the verifier, first compare the trusted
+SHA-256 with `(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash`.
+
+Only then open the ZIP in a new review directory. Its checks do not prove
+Git ancestry, validate a data snapshot, or approve a runtime. The archive is
+**review-only** and must not replace an existing project or environment.
 
 ## Local-First Quick Start
 
