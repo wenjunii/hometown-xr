@@ -1045,6 +1045,31 @@ The `-Report` path must be a new file in an existing directory. Use
 `-PythonExecutable`, `-Export`, and `-Reviews` as above to preview saved exports
 from a separate code checkout.
 
+Transient index or range errors get at most one retry within the existing
+request budget. To retry only specific unresolved stories, pass their IDs
+from a private report with `-FetchStoryId`. Those IDs must still be in the
+selected queue page and fit `-FetchLimit`. Reuse the exports, language, offset,
+and limit from the previous preview. For a 35-row preview:
+
+```powershell
+$Previous = Get-Content -LiteralPath 'C:\Private\hometown-context-preview.json' -Raw | ConvertFrom-Json
+$FailedIds = @($Previous.previews | Where-Object status -eq 'archive_unavailable' |
+    Select-Object -First 4 -ExpandProperty story_id)
+if (-not $FailedIds.Count) { throw 'No unavailable captures in the previous report.' }
+.\scripts\stories.ps1 -Action context-preview -Limit 35 -FetchLimit $FailedIds.Count `
+  -FetchStoryId $FailedIds -FallbackLimit 1 -Report 'C:\Private\context-retry.json'
+```
+
+`-FallbackLimit` is off by default. It allows up to two scans of recorded
+Common Crawl WET files after an indexed response could not be retrieved.
+Each scan needs the complete file within 256 MiB compressed, 1 GiB decoded,
+and a 45-second scan budget with network timeouts. Partial, oversize, or
+ambiguous files are not used. A WET result is labeled as archived plain text,
+not original HTML. It must contain exactly one conversion record for the
+same URL and capture time, and still meet the full-passage and contiguous
+window checks above. No additional data download is attempted in a default
+offline preview.
+
 Build the deterministic review ranking with:
 
 ```powershell

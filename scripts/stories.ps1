@@ -14,6 +14,11 @@ Show a read-only queue for English excerpts with insufficient context.
 
 Check five exact archived captures and write a new private review report.
 Does not expand saved stories, run an LLM, or change filter decisions.
+.EXAMPLE
+.\scripts\stories.ps1 -Action context-preview -Limit 35 -FetchLimit $FailedIds.Count -FetchStoryId $FailedIds -FallbackLimit 1
+
+Retry queued story IDs from a prior private report and allow one bounded
+recorded WET scan. See the README for loading the IDs.
 #>
 param(
     [ValidateSet(
@@ -61,6 +66,11 @@ param(
 
     [ValidateRange(0, 10)]
     [int]$FetchLimit = 0,
+
+    [string[]]$FetchStoryId,
+
+    [ValidateRange(0, 2)]
+    [int]$FallbackLimit = 0,
 
     [string]$Report,
 
@@ -178,8 +188,19 @@ if (
 if ($Issue -and $Action -ne "quality") {
     throw "Issue is valid only with -Action quality."
 }
-if (($PSBoundParameters.ContainsKey("FetchLimit") -or $Report) -and $Action -ne "context-preview") {
-    throw "FetchLimit and Report require -Action context-preview."
+if (
+    ($PSBoundParameters.ContainsKey("FetchLimit") -or $FetchStoryId -or
+        $PSBoundParameters.ContainsKey("FallbackLimit") -or $Report) -and $Action -ne "context-preview"
+) {
+    throw "FetchLimit, FetchStoryId, FallbackLimit, and Report require -Action context-preview."
+}
+if ($Action -eq "context-preview") {
+    if ($FetchStoryId -and $FetchLimit -eq 0) {
+        throw "FetchStoryId requires a positive FetchLimit."
+    }
+    if ($FallbackLimit -gt $FetchLimit) {
+        throw "FallbackLimit cannot exceed FetchLimit."
+    }
 }
 if ($All -and ($Crawl -or $Source)) {
     throw "All cannot be combined with Crawl or Source."
@@ -363,7 +384,8 @@ if ($Action -in @("quality", "context-preview")) {
         }
     }
     if ($Action -eq "context-preview") {
-        $Arguments += @("--fetch-limit", $FetchLimit)
+        $Arguments += @("--fetch-limit", $FetchLimit, "--fallback-limit", $FallbackLimit)
+        foreach ($StoryId in $FetchStoryId) { $Arguments += @("--fetch-story-id", $StoryId) }
         if ($Report) { $Arguments += @("--report", $Report) }
     }
 }
