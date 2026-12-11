@@ -2,6 +2,12 @@
 .SYNOPSIS
 Prepare, verify, export, or restore a local workstation snapshot.
 .EXAMPLE
+.\scripts\transfer.ps1 -Action source-check -Source C:\Projects\hometown-3080
+
+Check a stopped source's portable inventory and SQLite without connecting the
+store. This does not scan credentials or approve a snapshot. Run prepare with
+the original store before transferring.
+.EXAMPLE
 .\scripts\transfer.ps1 -Action prepare -Source C:\Projects\hometown-3080 -Store E:\HometownXR-store
 
 Scan the source and verify its current snapshot without publishing it. Exit
@@ -20,7 +26,7 @@ Only repeat with -Apply after approving the restore. -ExpectedSha256 remains
 available for older handoffs; the two options are mutually exclusive.
 #>
 param(
-    [ValidateSet("prepare", "export", "import", "verify", "status", "check")]
+    [ValidateSet("source-check", "prepare", "export", "import", "verify", "status", "check")]
     [string]$Action = "status",
     [string]$Store,
     [string]$Destination,
@@ -40,8 +46,8 @@ foreach ($Name in @("Store", "Destination", "Path", "Source", "ExpectedSha256", 
 if ($Store -and $Action -notin @("prepare", "export", "import", "status")) {
     throw "Store is valid only with prepare, export, import, or status."
 }
-if ($Source -and $Action -ne "prepare") {
-    throw "Source is valid only with prepare."
+if ($Source -and $Action -notin @("prepare", "source-check")) {
+    throw "Source is valid only with prepare or source-check."
 }
 if ($ExpectedSha256 -and $Action -ne "import") {
     throw "ExpectedSha256 is valid only with import."

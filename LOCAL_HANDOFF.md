@@ -76,6 +76,19 @@ Source changes detected during export stop publication. Keep writers stopped.
 
 ## Prepare Without Transferring
 
+When the original store is disconnected, an idle source can be checked on its
+own. Stop all writers and use the maintained script in a separate checkout:
+
+```powershell
+.\scripts\transfer.ps1 -Action source-check -Source 'C:\Projects\hometown-3080'
+```
+
+This checks the portable inventory and SQLite in read-only mode. It stops on an
+active lease, a pending SQLite journal, or changes during the inventory check.
+It does not read the store, scan credentials, issue a receipt, or
+authorize transfer. Reconnect the original store and run `prepare` below for
+the full check.
+
 If a folder handoff is already configured, use the maintained script in the
 production checkout or pass `-Source` from a separate code checkout. This
 avoids changing the code fingerprint of the existing production snapshot:

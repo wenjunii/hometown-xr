@@ -68,9 +68,19 @@ captures, evidence bundles, environments, and research data stay private.
 
 ## Prepare a 5090 Handoff
 
-Before moving anything, run the following from a separate code checkout with
-the maintained transfer script. Point it at the **production source**, not
-the isolated GPU validation checkout:
+Before moving anything, use a separate code checkout with the maintained
+transfer script. Point it at the **production source**, not the isolated GPU
+validation checkout. With all writers stopped, check the source even if the
+original USB is disconnected:
+
+```powershell
+.\scripts\transfer.ps1 -Action source-check -Source 'C:\Projects\hometown-3080'
+```
+
+This checks for a stable portable file inventory and runs SQLite `quick_check`
+without accessing the store. It stops on an active lease or a pending SQLite
+journal. Success does not scan credentials, verify a snapshot, or issue a receipt.
+Reconnect the original store and run the full check before transferring:
 
 ```powershell
 $Source = 'C:\Projects\hometown-3080'
