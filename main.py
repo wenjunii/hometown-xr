@@ -36,6 +36,7 @@ from config import (
     STORIES_DIR,
     STORY_ENRICHMENT_MAX_WORKERS,
     STORY_ENRICHMENT_WORKERS,
+    STORY_WORKBENCH_PORT,
     WORKSTATION_LEASE_HOURS,
     HardwareProfile,
     get_hardware_profile,
@@ -1154,8 +1155,12 @@ def main() -> None:
         help="open the searchable local story review workbench",
     )
     stories_serve_parser.add_argument("--host", default="127.0.0.1")
-    stories_serve_parser.add_argument("--port", type=int, default=8770)
+    stories_serve_parser.add_argument("--port", type=int, default=STORY_WORKBENCH_PORT)
     stories_serve_parser.add_argument("--open-browser", action="store_true")
+    stories_serve_parser.add_argument("--context-report", type=Path, help="inspect a saved preview report read-only")
+    stories_serve_parser.add_argument("--export", type=Path, help="primary export for the context report")
+    stories_serve_parser.add_argument("--short-export", type=Path, help="short export for the context report")
+    stories_serve_parser.add_argument("--reviews", type=Path, help="existing human reviews for comparison")
     stories_subparsers.add_parser(
         "review-export",
         help="export stories selected in the review workbench",
@@ -1663,6 +1668,25 @@ def main() -> None:
         except (OSError, ValueError, EOFError) as exc:
             parser.error(str(exc))
         print(json.dumps(result, indent=2))
+    elif args.command == "stories" and args.stories_command == "serve":
+        from story_workbench import serve_story_workbench
+
+        if not 1 <= args.port <= 65535:
+            parser.error("--port must be between 1 and 65535")
+        if not args.context_report and (args.export or args.short_export or args.reviews):
+            parser.error("--export, --short-export, and --reviews require --context-report")
+        try:
+            serve_story_workbench(
+                host=args.host,
+                port=args.port,
+                open_browser=args.open_browser,
+                context_report_path=args.context_report,
+                export_path=args.export,
+                short_export_path=args.short_export,
+                reviews_path=args.reviews,
+            )
+        except (OSError, ValueError, EOFError) as exc:
+            parser.error(str(exc))
     elif args.command == "stories":
         from full_source_recovery import (
             export_full_sources,
@@ -1849,17 +1873,6 @@ def main() -> None:
                 result = restore_story_packs(replace=args.replace)
         elif args.stories_command == "pack-status":
             result = story_pack_status()
-        elif args.stories_command == "serve":
-            if not 1 <= args.port <= 65535:
-                parser.error("--port must be between 1 and 65535")
-            from story_workbench import serve_story_workbench
-
-            serve_story_workbench(
-                host=args.host,
-                port=args.port,
-                open_browser=args.open_browser,
-            )
-            return
         elif args.stories_command == "review-export":
             from story_review import export_reviewed_stories
 

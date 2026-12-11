@@ -3,8 +3,10 @@
 Inspect, enrich, export, or review stories from accepted source passages.
 .DESCRIPTION
 Quality reads existing structured exports and review decisions without
-restoring story packs, changing labels, or rewriting source text. A code-only
-checkout can use an existing project environment with -PythonExecutable.
+restoring story packs, changing labels, or rewriting source text. Serve uses
+port 8771 by default. With -ContextReport, it compares a saved preview offline,
+with review and export writes disabled. These read-only actions can use an
+existing project environment with -PythonExecutable from a code-only checkout.
 .EXAMPLE
 .\scripts\stories.ps1 -Action quality -Language en -Issue insufficient_context -Limit 20
 
@@ -19,6 +21,10 @@ Does not expand saved stories, run an LLM, or change filter decisions.
 
 Retry queued story IDs from a prior private report and allow one bounded
 recorded WET scan. See the README for loading the IDs.
+.EXAMPLE
+.\scripts\stories.ps1 -Action serve -ContextReport 'C:\Private\context-preview.json' -OpenBrowser
+
+Compare saved and recovered excerpts locally without downloading or saving reviews.
 #>
 param(
     [ValidateSet(
@@ -74,6 +80,9 @@ param(
 
     [string]$Report,
 
+    [ValidateNotNullOrEmpty()]
+    [string]$ContextReport,
+
     [ValidateRange(0, 2147483647)]
     [int]$Offset = 0,
 
@@ -91,7 +100,7 @@ param(
     [string]$BindHost = "127.0.0.1",
 
     [ValidateRange(1, 65535)]
-    [int]$Port = 8770,
+    [int]$Port = 8771,
 
     [switch]$OpenBrowser,
 
@@ -122,9 +131,14 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $LockPath = Join-Path $Root "data\.crawler.lock"
 $StopPath = Join-Path $Root "data\.story-stop-request.json"
+$ContextComparison = $Action -eq "serve" -and $ContextReport
+$ReadOnlyStoryAction = $Action -in @("quality", "context-preview") -or $ContextComparison
+if ($ContextReport -and $Action -ne "serve") {
+    throw "ContextReport is valid only with -Action serve."
+}
 if ($PSBoundParameters.ContainsKey("PythonExecutable")) {
-    if ($Action -notin @("quality", "context-preview")) {
-        throw "PythonExecutable is valid only with -Action quality or context-preview."
+    if (-not $ReadOnlyStoryAction) {
+        throw "PythonExecutable is valid only with -Action quality, -Action context-preview, or -Action serve with -ContextReport."
     }
     if ([string]::IsNullOrWhiteSpace($PythonExecutable) -or
         -not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
@@ -133,7 +147,7 @@ if ($PSBoundParameters.ContainsKey("PythonExecutable")) {
     $Python = (Resolve-Path -LiteralPath $PythonExecutable).ProviderPath
 }
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
-    if ($Action -in @("quality", "context-preview")) {
+    if ($ReadOnlyStoryAction) {
         throw "Virtual environment is missing. Pass -PythonExecutable from an existing project environment."
     }
     throw "Virtual environment is missing. Run .\scripts\setup.ps1 first."
@@ -178,12 +192,11 @@ if (
 ) {
     throw "Limit is not valid with Action $Action."
 }
-if (
-    ($Export -or $ShortExport -or $Reviews -or $Language -or
-        $PSBoundParameters.ContainsKey("Offset")) -and
-    $Action -notin @("quality", "context-preview")
-) {
-    throw "Export, ShortExport, Reviews, Language, and Offset require quality or context-preview."
+if (($Export -or $ShortExport -or $Reviews) -and -not $ReadOnlyStoryAction) {
+    throw "Export, ShortExport, and Reviews require quality, context-preview, or serve with ContextReport."
+}
+if (($Language -or $PSBoundParameters.ContainsKey("Offset")) -and $Action -notin @("quality", "context-preview")) {
+    throw "Language and Offset require quality or context-preview."
 }
 if ($Issue -and $Action -ne "quality") {
     throw "Issue is valid only with -Action quality."
@@ -365,6 +378,12 @@ if ($Action -eq "serve") {
     $Arguments += @("--host", $BindHost, "--port", $Port)
     if ($OpenBrowser) {
         $Arguments += "--open-browser"
+    }
+    if ($ContextComparison) {
+        $Arguments = @("-B") + $Arguments + @("--context-report", $ContextReport)
+        if ($Export) { $Arguments += @("--export", $Export) }
+        if ($ShortExport) { $Arguments += @("--short-export", $ShortExport) }
+        if ($Reviews) { $Arguments += @("--reviews", $Reviews) }
     }
 }
 if ($Action -eq "curate") {
