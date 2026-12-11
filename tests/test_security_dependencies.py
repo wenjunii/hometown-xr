@@ -15,7 +15,7 @@ from dependency_profiles import read_project_requirements, read_requirements
 
 PATCHED = {
     "certifi": "2026.10.23",
-    "filelock": "4.2.1",
+    "filelock": "4.3.0",
     "fsspec": "2026.6.0",
     "pillow": "13.0.0",
     "setuptools": "84.2.1",
