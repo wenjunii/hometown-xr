@@ -11,7 +11,15 @@ code-only publishing work from #49. Production remains on its existing runtime
 and verified USB checkpoint. No environments, raw stories, review judgments,
 historical signatures, or production checkpoint rows were replaced.
 
-## Current Alert Coverage
+## Filelock Follow-Up
+
+The candidate now pins [`filelock==4.3.0`](https://pypi.org/project/filelock/4.3.0/)
+throughout its install manifests to address the advisories reported for
+`4.2.1`. The audit and GPU results below describe the earlier validated pins,
+not a new workstation run. Keep the full dependency and runtime validation
+gates in place before deployment.
+
+## Original Alert Coverage
 
 [Machine-readable coverage](security-advisory-coverage.json) compares all 325
 open default-branch alert instances, representing 85 distinct advisories, with
@@ -19,15 +27,15 @@ the candidate's exact pins in all six affected manifests. No candidate version
 falls in those reported vulnerable ranges; no alert instance is unverified.
 This does not close any alert on `main`.
 
-A fresh independent live audit also covers all pinned entries in the four
+The original independent live audit covered all pinned entries in the four
 audited manifests: 17 direct pins, 56 pins in each Windows GPU lock, and 16
-direct test pins. It reports no known vulnerabilities and uses no exceptions.
-The installed-environment audit has 78 entries and no reported vulnerabilities;
-it skips the local project and CUDA-local Torch version. The source project is
-tested/scanned separately, and the strict manifest audit covers upstream Torch
+direct test pins. It reported no known vulnerabilities and used no exceptions.
+The installed-environment audit had 78 entries and no reported vulnerabilities;
+it skipped the local project and CUDA-local Torch version. The source project was
+tested/scanned separately, and the strict manifest audit covered upstream Torch
 2.13.0 explicitly. This is not a complete Linux CUDA or developer transitive lock.
 
-Candidate versions include certifi 2026.10.23, filelock 4.2.1, fsspec 2026.6.0,
+Original candidate versions included certifi 2026.10.23, filelock 4.2.1, fsspec 2026.6.0,
 Pillow 13.0.0, urllib3 2.8.0, setuptools 84.2.1, Torch 2.13.0+cu130,
 Sentence Transformers 5.6.1, and Transformers 5.10.4. The new Certifi proposals
 #47/#48 use 2026.10.18 and are superseded by this newer coordinated pin.
