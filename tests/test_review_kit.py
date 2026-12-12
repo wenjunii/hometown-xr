@@ -1,8 +1,11 @@
 import hashlib
+import json
 import shutil
 import stat
 import subprocess
+import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -89,6 +92,24 @@ def test_code_zip_refuses_incomplete_ancestry_and_floating_refs(history, tmp_pat
     assert not output.exists()
 
 
+def test_compare_marks_stale_code_and_locks_without_certifying_runtime(history, tmp_path, monkeypatch):
+    import portable_transfer
+
+    root, old, new = history
+    archive = tmp_path / "review.zip"
+    kit = build_review_kit(root, old, archive)
+    monkeypatch.setattr(portable_transfer, "compare_local_checkpoint", lambda source: {"data_matches_checkpoint": True})
+    result = review_kit.compare_review_kit(root, archive, old, kit["sha256"], root, new)
+    assert result["local_committed_head"] == new
+    assert not result["kit"]["same_commit"] and result["kit"]["changed_files"] == 1
+    assert result["kit"]["changed_manifests"] == ["requirements-lock.txt"]
+    assert result["validation_reference"]["same_commit"]
+    assert not result["gpu_evidence_verified"] and not result["deployment_approved"]
+    assert not result["applied"] and result["production"]["data_matches_checkpoint"]
+    with pytest.raises(ValueError, match="checksum"):
+        review_kit.compare_review_kit(root, archive, old, "0" * 64, root, new)
+
+
 def test_code_zip_does_not_overwrite_or_write_inside_checkout(history, tmp_path):
     root, _, commit = history
     existing = tmp_path / "review.zip"
@@ -162,6 +183,52 @@ def _fixture_zip(tmp_path, members):
         for name, content in members:
             archive.writestr(PREFIX + name if isinstance(name, str) else name, content)
     return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("launcher", ["python", "powershell"])
+def test_detached_verifier_uses_trusted_python(tmp_path, monkeypatch, launcher):
+    path, sha = _fixture_zip(tmp_path, [("README.md", b"Review only\n")])
+    trusted = tmp_path / "trusted verifier"
+    trusted.mkdir()
+    root = Path(review_kit.__file__).parent
+    for name in ("review_kit.py", "credential_guard.py"):
+        shutil.copyfile(root / name, trusted / name)
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "invalid home"))
+    if launcher == "powershell":
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            pytest.skip("PowerShell is not installed")
+        script = trusted / "scripts/review-kit.ps1"
+        script.parent.mkdir()
+        shutil.copyfile(root / "scripts/review-kit.ps1", script)
+        # Explicit selection must bypass even an existing, broken local environment.
+        stale = trusted / ".venv/Scripts/python.exe"
+        stale.parent.mkdir(parents=True)
+        stale.touch()
+        command = [
+            pwsh, "-NoProfile", "-NonInteractive", "-File", str(script),
+            "-PythonExecutable", sys.executable, "-Action", "verify",
+            "-Commit", PIN, "-Archive", path.name, "-ExpectedSha256",
+        ]
+    else:
+        command = [
+            sys.executable, "-B", "-s", "-E", str(trusted / "review_kit.py"),
+            "--action", "verify", "--commit", PIN, "--archive", path.name, "--expected-sha256",
+        ]
+
+    before = set(tmp_path.rglob("*"))
+    for checksum in (sha, "0" * 64):
+        result = subprocess.run(
+            [*command, checksum], cwd=tmp_path, capture_output=True, text=True,
+            timeout=90 if sys.platform == "win32" else 30,
+        )
+        if checksum == sha:
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["verified"]
+        else:
+            assert result.returncode != 0
+            assert "checksum" in result.stderr
+    assert set(tmp_path.rglob("*")) == before
 
 
 def test_verify_legacy_directory_entries_and_pins(tmp_path):

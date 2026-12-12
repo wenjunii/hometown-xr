@@ -105,6 +105,8 @@ _HTML = """<!doctype html>
           <section id="recovered" class="excerpt-panel" aria-labelledby="recoveredTitle" hidden>
             <h3 id="recoveredTitle">Recovered excerpt</h3>
             <p id="recoveredStatus" class="excerpt-meta" role="status"></p>
+            <button type="button" id="approveRecovery" class="primary" hidden>Approve excerpt</button>
+            <p id="approvalStatus" role="status" hidden></p>
             <p id="recoveredBefore" class="omission" hidden></p>
             <div id="recoveredPassage" class="passage"></div>
             <p id="recoveredAfter" class="omission" hidden></p>
@@ -155,6 +157,9 @@ main{height:calc(100vh - 148px);display:grid;grid-template-columns:370px minmax(
 .excerpt-panel details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;color:var(--muted);font-size:12px}.excerpt-panel summary{cursor:pointer}.excerpt-panel dl{margin:8px 0}.excerpt-panel dd{margin:0 0 6px}
 .context-ok{color:var(--green);font-weight:700}.context-state{color:var(--amber);font-weight:700}.context-mode .row-meta{flex-wrap:wrap;overflow-wrap:anywhere}.context-mode .detail-head>div{min-width:0;overflow-wrap:anywhere}.context-mode .evidence p{overflow-wrap:anywhere}
 #export[hidden],#sourceLink[hidden],.review-panel[hidden]{display:none}
+#approveRecovery{margin-bottom:12px}#approvalStatus{color:var(--red);overflow-wrap:anywhere}
+.header-status{min-width:0;flex-wrap:wrap}#coverage{overflow-wrap:anywhere}
+@media(max-width:760px){.context-mode header{height:auto;flex-wrap:wrap;gap:8px}.context-mode .header-status{gap:8px;max-width:100%}.context-mode #coverage{white-space:normal;text-align:left}}
 @media(max-width:1080px){.comparing{grid-template-columns:1fr;gap:16px}.comparing .excerpt-panel+ .excerpt-panel{border-left:0;border-top:1px solid var(--line);padding:16px 0 0}}
 """
 
@@ -170,15 +175,20 @@ const contextLabels={review_candidate:"Recovered",not_fetched:"Not checked",arch
 const boundaryLabels={context_limit:"Context limit",character_limit:"Length limit",structural_boundary:"Section boundary",document_start:"Start of capture",document_end:"End of capture"};
 function renderStatus(){
   const s=state.status,r=s.context_report;
-  $("export").hidden=s.read_only;
+  const approvals=s.context_approvals;
+  $("export").hidden=s.read_only&&!approvals;
+  if(approvals){
+    $("export").textContent="Export approved ("+approvals.length+")";
+    $("export").disabled=!approvals.length;
+  }
   document.body.classList.toggle("context-mode",s.read_only);
-  $("coverage").textContent=r?`Read only | ${r.counts.review_candidate||0} recovered${r.missing_stories?` | ${r.missing_stories} not in exports`:""}`:`${s.stories} stories | ${s.reviewed} reviewed | ${s.decisions.selected} selected`;
+  $("coverage").textContent=r?`${approvals?"Private review":"Read only"} | ${r.counts.review_candidate||0} recovered${r.missing_stories?` | ${r.missing_stories} not in exports`:""}`:`${s.stories} stories | ${s.reviewed} reviewed | ${s.decisions.selected} selected`;
   $("sort").options[0].textContent=r?"Recovered first":"Match order";
   $("emptyContext").hidden=!r;
   $("emptyContext").textContent=r?.missing_stories?"Some report stories are no longer in these exports.":"No stories match these filters.";
   fillOptions("language",s.languages,"All languages");fillOptions("domain",s.domains,"All domains");fillOptions("keyword",s.keywords,"All keywords");
 }
-function storyButton(row){const button=document.createElement("button");button.type="button";button.className="story-row"+(row.story_id===state.selectedId?" active":"");button.onclick=()=>selectStory(row.story_id);const head=document.createElement("div");head.className="row-head";const matches=document.createElement("span");matches.textContent=`Match ${(row.match_numbers||[]).join(", ")}`;const language=document.createElement("span");language.textContent=row.language;head.append(matches,language);const seed=document.createElement("div");seed.className="row-seed";seed.textContent=row.seed_paragraph||row.excerpt;const meta=document.createElement("div");meta.className="row-meta";const domain=document.createElement("span");domain.textContent=row.domain||"unknown source";const decision=document.createElement("span");decision.className=`decision ${row.decision}`;decision.textContent=decisionLabel(row.decision);if(row.context_status){decision.className=row.context_status==="review_candidate"?"context-ok":"context-state";decision.textContent=contextLabels[row.context_status]}meta.append(domain,decision);button.append(head,seed,meta);return button}
+function storyButton(row){const button=document.createElement("button");button.type="button";button.className="story-row"+(row.story_id===state.selectedId?" active":"");button.onclick=()=>selectStory(row.story_id);const head=document.createElement("div");head.className="row-head";const matches=document.createElement("span");matches.textContent=`Match ${(row.match_numbers||[]).join(", ")}`;const language=document.createElement("span");language.textContent=row.language;head.append(matches,language);const seed=document.createElement("div");seed.className="row-seed";seed.textContent=row.seed_paragraph||row.excerpt;const meta=document.createElement("div");meta.className="row-meta";const domain=document.createElement("span");domain.textContent=row.domain||"unknown source";const decision=document.createElement("span");decision.className=`decision ${row.decision}`;decision.textContent=decisionLabel(row.decision);if(row.context_status){decision.className=row.context_status==="review_candidate"?"context-ok":"context-state";decision.textContent=state.status?.context_approvals?.includes(row.story_id)?"Approved":contextLabels[row.context_status]}meta.append(domain,decision);button.append(head,seed,meta);return button}
 function renderList(){const list=$("storyList");list.replaceChildren(...state.rows.map(storyButton));$("resultCount").textContent=`${state.total} ${state.total===1?"story":"stories"}`;const start=state.total?state.offset+1:0,end=Math.min(state.offset+state.limit,state.total);$("pageText").textContent=`${start}-${end}`;$("previous").disabled=state.offset===0;$("next").disabled=state.offset+state.limit>=state.total}
 function addTag(text){const span=document.createElement("span");span.textContent=text;$("tags").appendChild(span)}
 function metadata(label,value){const div=document.createElement("div"),dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=label;dd.textContent=value;div.append(dt,dd);return div}
@@ -213,6 +223,12 @@ function renderComparison(row){
   if(!preview)return;
   $("savedSize").textContent=excerptSize(story);
   $("archiveDetails").hidden=!excerpt;
+  const approvals=state.status?.context_approvals;
+  const approved=approvals?.includes(row.story_id);
+  $("approveRecovery").hidden=!approvals||!excerpt||!row.evidence_sha256;
+  $("approveRecovery").textContent=approved?"Withdraw approval":"Approve excerpt";
+  $("approveRecovery").className=approved?"secondary":"primary";
+  $("approvalStatus").hidden=true;
   $("archiveDetails").open=false;
   $("archiveMetadata").replaceChildren();
   $("recoveredBefore").hidden=$("recoveredAfter").hidden=true;
@@ -225,11 +241,13 @@ function renderComparison(row){
   }
   const archive=preview.archive;
   $("recoveredStatus").textContent=`${excerptSize(excerpt)} | ${archive.kind==="wet_conversion"?"Recorded WET text":"Extracted WARC text"}`;
+  if(preview.alternate)$("recoveredStatus").textContent+=" | Alternate capture: "+preview.capture.warc_date;
+  if(story.omissions?.length)$("recoveredStatus").textContent+=" | Separate window around the match";
   for(const [id,boundary,index] of [["recoveredBefore",excerpt.boundary_before,excerpt.start_paragraph_index],["recoveredAfter",excerpt.boundary_after,excerpt.end_paragraph_index]]){
     const node=$(id);node.hidden=false;
     node.textContent=`Source paragraph ${index+1}${boundaryLabels[boundary]?` | ${boundaryLabels[boundary]}`:""}`;
   }
-  $("archiveMetadata").append(metadata("Capture date",row.warc_date),metadata("Archive file",archive.filename),metadata("Payload SHA-256",archive.raw_payload_sha256));
+  $("archiveMetadata").append(metadata("Capture date",preview.capture.warc_date),metadata("Archive file",archive.filename),metadata("Payload SHA-256",archive.raw_payload_sha256));
 }
 function renderDecision(){document.querySelectorAll("[data-decision]").forEach(button=>button.classList.toggle("active",button.dataset.decision===state.decision))}
 function renderQualityFlags(check){
@@ -253,9 +271,33 @@ async function loadStatus(){
 async function loadStories(reset=false){if(reset)state.offset=0;const result=await api("/api/stories?"+filterQuery());state.rows=result.stories;state.total=result.total;renderList();if(state.selectedId&&!state.rows.some(row=>row.story_id===state.selectedId)){state.selectedId=null;state.detail=null;renderDetail()}if(!state.selectedId&&state.rows.length)await selectStory(state.rows[0].story_id)}
 async function selectStory(id){state.selectedId=id;const row=await api("/api/stories/"+encodeURIComponent(id));if(state.selectedId!==id)return;state.detail=row;renderList();renderDetail()}
 async function saveReview(){if(!state.selectedId)return;const storyId=state.selectedId,reviewer=$("reviewer").value.trim();localStorage.setItem("hometownReviewer",reviewer);try{await api("/api/review",{method:"POST",body:JSON.stringify({story_id:storyId,decision:state.decision,notes:$("notes").value,reviewer})});await Promise.all([loadStatus(),loadStories(false)]);if(state.selectedId===storyId){state.detail=await api("/api/stories/"+encodeURIComponent(storyId));renderDetail()}$("message").textContent="Review saved"}catch(error){$("message").textContent=error.message}}
-async function exportSelected(){try{const result=await api("/api/export",{method:"POST",body:"{}"});$("coverage").textContent=`Exported ${result.selected_stories} selected stories`}catch(error){$("coverage").textContent=error.message}}
+async function approveRecovery(){
+  const row=state.detail;
+  if(!row?.evidence_sha256||row.story_id!==state.selectedId)return;
+  const approved=!state.status.context_approvals.includes(row.story_id);
+  $("approveRecovery").disabled=true;
+  try{
+    await api("/api/context-decision",{method:"POST",body:JSON.stringify({
+      story_id:row.story_id,evidence_sha256:row.evidence_sha256,approved
+    })});
+    await loadStatus();
+    renderList();
+    if(state.selectedId===row.story_id)renderComparison(row);
+  }catch(error){
+    $("approvalStatus").hidden=false;
+    $("approvalStatus").textContent=error.message;
+  }finally{$("approveRecovery").disabled=false}
+}
+$("approveRecovery").onclick=approveRecovery;
+async function exportSelected(){
+  const recovery=Boolean(state.status?.context_approvals);
+  try{
+    const result=await api(recovery?"/api/context-export":"/api/export",{method:"POST",body:"{}"});
+    $("coverage").textContent=recovery?result.exported+" saved in "+result.folder:result.selected_stories+" selected stories exported";
+  }catch(error){$("coverage").textContent=error.message}
+}
 let searchTimer;["language","domain","keyword","decision","quality_issue","sort"].forEach(id=>$(id).onchange=()=>loadStories(true));$("search").oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>loadStories(true),180)};$("previous").onclick=()=>{state.offset=Math.max(0,state.offset-state.limit);loadStories()};$("next").onclick=()=>{state.offset+=state.limit;loadStories()};document.querySelectorAll("[data-decision]").forEach(button=>button.onclick=()=>{state.decision=button.dataset.decision;renderDecision()});$("saveReview").onclick=saveReview;$("export").onclick=exportSelected;
-Promise.all([loadStatus(),loadStories(true)]).catch(error=>{$("coverage").textContent=error.message});
+loadStatus().then(()=>loadStories(true)).catch(error=>{$("coverage").textContent=error.message});
 """
 
 
@@ -346,13 +388,30 @@ class _StoryWorkbenchHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self.index.read_only:
-            self._error(ValueError("context comparison is read-only"), HTTPStatus.FORBIDDEN)
-            return
+            host = self.headers.get("Host", "")
+            if (
+                not self.index.approvals
+                or self.path not in {"/api/context-decision", "/api/context-export"}
+                or host not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+                or self.headers.get("Origin") != f"http://{host}"
+                or self.headers.get_content_type() != "application/json"
+            ):
+                self._error(ValueError("context comparison is read-only"), HTTPStatus.FORBIDDEN)
+                return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length > 64 * 1024:
+            if not 0 <= length <= 64 * 1024:
                 raise ValueError("request is too large")
             payload = json.loads(self.rfile.read(length) or b"{}")
+            if self.index.read_only:
+                approvals = self.index.approvals
+                if self.path == "/api/context-export":
+                    self._json(approvals.export())
+                else:
+                    self._json(approvals.decide(
+                        payload.get("story_id"), payload.get("evidence_sha256"), payload.get("approved")
+                    ))
+                return
             if self.path == "/api/review":
                 self._json(
                     self.index.review(
@@ -385,6 +444,7 @@ def serve_story_workbench(
     open_browser: bool = False,
     *,
     context_report_path: Path | None = None,
+    approval_dir: Path | None = None,
     export_path: Path | None = None,
     short_export_path: Path | None = None,
     reviews_path: Path | None = None,
@@ -396,6 +456,7 @@ def serve_story_workbench(
         export_path or DEFAULT_STORY_EXPORT,
         reviews_path or DEFAULT_STORY_REVIEWS,
         context_report_path=context_report_path,
+        approval_dir=approval_dir,
         short_export_path=short_export_path,
     )
     server = ThreadingHTTPServer((host, port), _StoryWorkbenchHandler)

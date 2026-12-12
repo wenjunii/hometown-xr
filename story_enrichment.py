@@ -33,6 +33,7 @@ from processor import (
     extract_paragraphs_from_wet,
 )
 from record_identity import stable_record_id
+from story_markdown import blockquote, story_markdown
 from story_operations import (
     AdaptiveWorkerController,
     StoryFailureLedger,
@@ -49,14 +50,6 @@ logger = logging.getLogger(__name__)
 
 def _count_label(count: int, singular: str) -> str:
     return f"{count} {singular}{'' if count == 1 else 's'}"
-
-
-def _markdown_blockquote(text: str) -> str:
-    lines = []
-    for raw_line in normalize_extracted_text(text).splitlines():
-        line = raw_line.rstrip()
-        lines.append(f"> {line}" if line else ">")
-    return "\n".join(lines)
 
 
 def _match_reference_label(match_numbers: list[int]) -> str:
@@ -850,31 +843,15 @@ def export_stories(
                     if paragraph["role"] == "seed"
                 )
                 handle.write("#### Accepted Filter Paragraph\n\n")
-                handle.write(_markdown_blockquote(str(seed_paragraph["text"])))
+                handle.write(blockquote(str(seed_paragraph["text"])))
                 handle.write("\n\n")
                 handle.write("#### Extracted Source Story\n\n")
-                previous_paragraph_index = None
-                for paragraph in story["paragraphs"]:
-                    paragraph_index = int(paragraph["paragraph_index"])
-                    if (
-                        previous_paragraph_index is not None
-                        and paragraph_index > previous_paragraph_index + 1
-                    ):
-                        omitted = paragraph_index - previous_paragraph_index - 1
-                        handle.write(
-                            f"*{_count_label(omitted, 'intervening source paragraph')} "
-                            "omitted; "
-                            "excerpts remain in source order.*\n\n"
-                        )
-                    handle.write(_markdown_blockquote(str(paragraph["text"])))
-                    handle.write("\n\n")
-                    previous_paragraph_index = paragraph_index
+                handle.write(story_markdown(story) + "\n\n")
                 handle.write("---\n" if position == len(rows) else "---\n\n")
         os.replace(temporary, destination)
         generated.add(destination)
-    for old_export in export_path.glob("stories_*.md"):
-        if old_export not in generated:
-            old_export.unlink()
+    # Other exports and user notes share this prefix. A filename is not proof
+    # of ownership; the returned markdown_paths lists only this run's files.
     return {
         "schema_version": 1,
         "unique_stories": len(stories),

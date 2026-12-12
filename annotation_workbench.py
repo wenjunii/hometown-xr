@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from config import EVALUATION_DIR
 from evaluation import (
     annotation_queue,
     evaluation_campaign,
     evaluation_status,
+    is_blind_holdout,
     label_annotation,
     multilingual_recall_report,
     undo_annotation,
@@ -115,8 +120,10 @@ function renderStatus(){
   const values=[['Positive',s.labels?.positive||0],['Negative',s.labels?.negative||0],['Languages',Object.keys(s.sampled_funnel_by_language||{}).length],['Keyword shadow',s.candidate_reservoir?.keyword_shadow||0]];$('coverage').innerHTML=values.map(([k,v])=>`<dt>${k}</dt><dd>${v}</dd>`).join('');
 }
 async function load(){
+  $('prediction').disabled=$('split').value!=='tuning';
+  if($('prediction').disabled)$('prediction').value='';
   showMessage('Loading queue');const q=new URLSearchParams();if($('language').value)q.set('language',$('language').value);if($('prediction').value)q.set('prediction',$('prediction').value);q.set('split',$('split').value);if($('relabel').checked)q.set('relabel','1');const campaignMode=$('mode').value==='campaign';
-  try{const [queue,status]=await Promise.all([api((campaignMode?'/api/campaign?':'/api/queue?')+q),api('/api/status')]);state.queue=queue.samples;state.campaign=queue.campaign||null;state.index=0;state.status=status;const langs=Object.keys(status.sampled_funnel_by_language||{});const old=$('language').value;$('language').innerHTML='<option value="">All languages</option>'+langs.map(x=>`<option value="${x}">${x}</option>`).join('');$('language').value=old;renderStatus();render();showMessage(queue.samples.length?'Queue ready':(state.campaign?.blocked_phases?.length?'Campaign needs more representative crawl samples':'No samples match these filters'))}
+  try{const [queue,status]=await Promise.all([api((campaignMode?'/api/campaign?':'/api/queue?')+q),api('/api/status')]);state.queue=queue.samples;state.campaign=queue.campaign||null;state.index=0;state.status=status;const langs=Object.keys(status.sampled_funnel_by_language||{});const old=$('language').value;$('language').replaceChildren(new Option('All languages',''),...langs.map(x=>new Option(x,x)));$('language').value=old;renderStatus();render();showMessage(queue.samples.length?'Queue ready':(state.campaign?.blocked?'Campaign needs more representative crawl samples':'No samples match these filters'))}
   catch(e){showMessage(e.message,true)}
 }
 async function label(value){
@@ -133,29 +140,26 @@ load();
 
 
 def _public_row(row: dict) -> dict:
-    result = dict(row)
-    blind = (
-        result.get("sample_role") == "benchmark"
-        and result.get("evaluation_split") == "holdout"
+    if not is_blind_holdout(row):
+        return {**row, "blind": False}
+    fields = ("sample_id", "language", "paragraph", "url", "notes", "content_label", "labeled_at")
+    return {"blind": True, **{key: row[key] for key in fields if key in row}}
+
+
+def _public_queue(rows: list[dict], prediction: str) -> list[dict]:
+    # Neither phase ordering nor a prediction-specific query should disclose a holdout label.
+    blind = [] if prediction else sorted(
+        (row for row in rows if is_blind_holdout(row)),
+        key=lambda row: hashlib.sha256(row["sample_id"].encode()).digest(),
     )
-    result["blind"] = blind
-    if blind:
-        for key in (
-            "predicted_accept",
-            "semantic_score",
-            "narrative_score",
-            "uncertainty_score",
-            "selection_reason",
-            "concept_match",
-            "matched_keywords",
-            "predicted_content_category",
-        ):
-            result.pop(key, None)
-    return result
+    return [_public_row(row) for row in blind] + [
+        _public_row(row) for row in rows if not is_blind_holdout(row)
+    ]
 
 
 class _WorkbenchHandler(BaseHTTPRequestHandler):
     server_version = "HometownXRWorkbench/1"
+    _MAX_POST_BYTES = 64 * 1024
 
     def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
         self.send_response(status)
@@ -180,6 +184,9 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
         self._json({"error": str(exc)}, status)
 
     def do_GET(self) -> None:
+        if self.server.external_sample and self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+            self._error(ValueError("private workbench is local only"), HTTPStatus.FORBIDDEN)
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self._send(_HTML.encode(), "text/html; charset=utf-8")
@@ -195,15 +202,24 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             return
         try:
             if parsed.path == "/api/status":
-                self._json(evaluation_status())
+                if self.server.external_sample:
+                    rows = annotation_queue(self.server.annotation_path, relabel=True)
+                    counts = {key: sum(r.get("label") == key for r in rows) for key in ("positive", "negative")}
+                    self._json({
+                        "samples": len(rows), "labeled": sum(counts.values()), "labels": counts,
+                        "sampled_funnel_by_language": {r.get("language", "unknown"): {} for r in rows},
+                    })
+                else:
+                    self._json(evaluation_status())
                 return
-            if parsed.path == "/api/multilingual":
+            if parsed.path == "/api/multilingual" and not self.server.external_sample:
                 self._json(multilingual_recall_report())
                 return
             if parsed.path == "/api/queue":
                 query = parse_qs(parsed.query)
                 prediction = (query.get("prediction") or [""])[0]
                 rows = annotation_queue(
+                    annotation_path=self.server.annotation_path,
                     language=(query.get("language") or [None])[0],
                     predicted_accept=(
                         None if not prediction else prediction == "accepted"
@@ -211,14 +227,14 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
                     split=(query.get("split") or ["all"])[0],
                     relabel=(query.get("relabel") or ["0"])[0] == "1",
                 )
-                self._json({"samples": [_public_row(row) for row in rows]})
+                self._json({"samples": _public_queue(rows, prediction)})
                 return
             if parsed.path == "/api/campaign":
                 query = parse_qs(parsed.query)
                 prediction = (query.get("prediction") or [""])[0]
                 language = (query.get("language") or [""])[0]
                 split = (query.get("split") or ["all"])[0]
-                campaign = evaluation_campaign()
+                campaign = evaluation_campaign(self.server.annotation_path)
                 rows = [
                     row
                     for row in campaign.pop("samples")
@@ -235,8 +251,11 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
                 ]
                 self._json(
                     {
-                        "campaign": campaign,
-                        "samples": [_public_row(row) for row in rows],
+                        "campaign": {
+                            "completed": campaign["completed"], "target": campaign["target"],
+                            "blocked": bool(campaign["blocked_phases"]),
+                        },
+                        "samples": _public_queue(rows, prediction),
                     }
                 )
                 return
@@ -245,15 +264,46 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             return
         self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
+    def _forbid_private_post(self) -> None:
+        self.close_connection = True
+        self._error(ValueError("private workbench is local only"), HTTPStatus.FORBIDDEN)
+        # Closing with unread POST data can reset the socket on Windows before
+        # the client receives the 403. Discard a bounded body without parsing it.
+        try:
+            remaining = int(self.headers.get("Content-Length", "0"))
+            if not 0 < remaining <= self._MAX_POST_BYTES:
+                return
+            deadline = time.monotonic() + 0.25
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                chunk = self.rfile.read1(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (ValueError, OSError):
+            return  # Malformed length or client disconnect; the denial was already sent.
+
     def do_POST(self) -> None:
+        if self.server.external_sample:
+            host = f"127.0.0.1:{self.server.server_port}"
+            if (
+                self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}"
+                or self.headers.get_content_type() != "application/json"
+            ):
+                self._forbid_private_post()
+                return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length > 64 * 1024:
+            if not 0 <= length <= self._MAX_POST_BYTES:
                 raise ValueError("request is too large")
             payload = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/api/label":
                 self._json(
                     label_annotation(
+                        annotation_path=self.server.annotation_path,
                         sample_id=str(payload.get("sample_id", "")),
                         label=str(payload.get("label", "")),
                         content_label=payload.get("content_label"),
@@ -264,7 +314,7 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
                 )
                 return
             if self.path == "/api/undo":
-                self._json(undo_annotation(sample_id=payload.get("sample_id")))
+                self._json(undo_annotation(self.server.annotation_path, sample_id=payload.get("sample_id")))
                 return
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         except RuntimeError as exc:
@@ -280,9 +330,17 @@ def serve_annotation_workbench(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = False,
+    annotation_path: Path | None = None,
 ) -> None:
     """Serve the annotation workbench until interrupted."""
+    if annotation_path is not None:
+        if host != "127.0.0.1":
+            raise ValueError("private sample review must bind to 127.0.0.1")
+        if annotation_path.is_symlink() or not annotation_path.is_file() or annotation_path.suffix != ".jsonl":
+            raise ValueError("provide an existing annotation JSONL file")
     server = ThreadingHTTPServer((host, port), _WorkbenchHandler)
+    server.external_sample = annotation_path is not None
+    server.annotation_path = annotation_path or EVALUATION_DIR / "annotations.jsonl"
     url = f"http://{host}:{server.server_port}/"
     logger.info("Annotation workbench: %s", url)
     if open_browser:

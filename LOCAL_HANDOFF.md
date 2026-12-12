@@ -83,11 +83,26 @@ own. Stop all writers and use the maintained script in a separate checkout:
 .\scripts\transfer.ps1 -Action source-check -Source 'C:\Projects\hometown-3080'
 ```
 
+To bypass automatic Python selection, append `-PythonExecutable 'C:\Python311\python.exe'`
+with the local path to a trusted Python 3.10+ executable. The current
+`transfer.ps1` and `review-kit.ps1` accept it for every action. They resolve
+the path before running and stop if it is missing. Older snapshot receivers
+may not support this option; keep the original receiver with its snapshot.
+
 This checks the portable inventory and SQLite in read-only mode. It stops on an
 active lease, a pending SQLite journal, or changes during the inventory check.
 It does not read the store, scan credentials, issue a receipt, or
 authorize transfer. Reconnect the original store and run `prepare` below for
 the full check.
+
+To check whether a previously prepared code ZIP still matches the committed
+checkout, run [review-kit compare](README.md#check-for-drift) on the sender.
+It also compares the historical GPU commit and local folder checkpoint.
+New folder checkpoints have a data-only digest. With older checkpoints a
+matching code digest allows the combined fingerprint to identify data changes;
+otherwise `data_matches_checkpoint: null` means unknown, not a pass.
+This is a diagnostic, not a transfer gate: use the verified snapshot and
+actual GPU evidence before changing workstations or runtimes.
 
 If a folder handoff is already configured, use the maintained script in the
 production checkout or pass `-Source` from a separate code checkout. This

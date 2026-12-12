@@ -118,6 +118,30 @@ def test_story_review_index_filters_saves_and_exports_selected_rows(tmp_path):
     ).read_text(encoding="utf-8")
 
 
+def test_reviewed_markdown_marks_every_gap_without_changing_source(tmp_path):
+    export = tmp_path / "stories_complete.jsonl.gz"
+    _write_export(export)
+    with gzip.open(export, "rt", encoding="utf-8") as handle:
+        row = json.loads(next(handle))
+    story = row["story"]
+    story["paragraphs"] = [
+        {"paragraph_index": index, "text": text, "role": role}
+        for index, text, role in [(2, "First", "referenced_event"), (37, "Next", "seed"), (39, "Last", "context_after")]
+    ]
+    story["text"] = "First\n\nNext\n\nLast"
+    with gzip.open(export, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+    reviews = tmp_path / "reviews.jsonl"
+    reviews.write_text(json.dumps({"story_id": row["story_id"], "decision": "selected"}))
+    target = tmp_path / "reviewed.jsonl.gz"
+    export_reviewed_stories(export, reviews, target)
+    with gzip.open(target, "rt", encoding="utf-8") as handle:
+        assert json.loads(next(handle))["story"] == story
+    markdown = (tmp_path / "reviewed.md").read_text(encoding="utf-8")
+    assert markdown.index("> First") < markdown.index("34 intervening source paragraphs omitted") < markdown.index("> Next")
+    assert markdown.index("> Next") < markdown.index("1 intervening source paragraph omitted") < markdown.index("> Last")
+
+
 def test_story_review_rejects_unknown_story_and_supports_unreview(tmp_path):
     export_path = tmp_path / "stories_complete.jsonl.gz"
     reviews_path = tmp_path / "reviews.jsonl"
@@ -208,6 +232,10 @@ def test_quality_cli_does_not_access_story_packs(tmp_path, monkeypatch, capsys):
     assert list(tmp_path.iterdir()) == [source]
 
 
+# Cold Windows PowerShell startup plus Python imports can exceed 30 seconds.
+WRAPPER_TIMEOUT = 90 if sys.platform == "win32" else 30
+
+
 def test_quality_wrapper_reuses_python_without_changing_input(tmp_path):
     pwsh = shutil.which("pwsh")
     if not pwsh:
@@ -219,13 +247,13 @@ def test_quality_wrapper_reuses_python_without_changing_input(tmp_path):
     _write_export(source)
     before = source.read_bytes()
 
-    args = [pwsh, "-NoProfile", "-File", str(script), "-PythonExecutable", sys.executable]
+    args = [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script), "-PythonExecutable", sys.executable]
     run = subprocess.run(
         [*args, "-Action", "quality", "-Export", str(source), "-Reviews", str(reviews), "-Limit", "1"],
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=WRAPPER_TIMEOUT,
     )
 
     assert run.returncode == 0, run.stderr
@@ -235,7 +263,30 @@ def test_quality_wrapper_reuses_python_without_changing_input(tmp_path):
     assert source.read_bytes() == before and not reviews.exists()
 
     rejected = subprocess.run(
-        [*args, "-Action", "export"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+        [*args, "-Action", "export"], cwd=tmp_path, capture_output=True, text=True, timeout=WRAPPER_TIMEOUT
     )
     assert rejected.returncode != 0
     assert "PythonExecutable is valid only with -Action quality" in rejected.stderr
+
+
+def test_preview_wrapper_resolves_private_paths_from_callers_directory(tmp_path):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is not installed")
+    root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "saved excerpts.jsonl.gz"
+    _write_export(source)
+    args = [
+        pwsh, "-NoProfile", "-NonInteractive", "-File", str(root / "scripts" / "stories.ps1"),
+        "-PythonExecutable", sys.executable, "-Action", "context-preview",
+        "-Export", source.name, "-Reviews", "private reviews.jsonl", "-IncludeGaps",
+    ]
+    for name, previous in (("first report.json", []), ("next.json", ["-ResumeReport", "first report.json"])):
+        run = subprocess.run(
+            [*args, *previous, "-Report", name], cwd=tmp_path,
+            capture_output=True, text=True, timeout=WRAPPER_TIMEOUT,
+        )
+        assert run.returncode == 0, run.stderr
+        report = json.loads((tmp_path / name).read_text(encoding="utf-8"))
+        assert report["fetch_attempts"] == 0 and report["unattempted"] == 2
+    assert not (tmp_path / "private reviews.jsonl").exists()

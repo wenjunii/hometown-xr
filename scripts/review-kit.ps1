@@ -1,13 +1,19 @@
 <#
 .SYNOPSIS
-Build or verify a review-only code ZIP without transferring research data.
+Build, verify or compare a review-only code ZIP without transferring research data.
 .EXAMPLE
 .\scripts\review-kit.ps1 -Commit $Commit -Archive C:\Private\hometown-review-only.zip
 .EXAMPLE
-.\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
+.\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -PythonExecutable $Python
 
 Verify a transferred code ZIP from a trusted copy of this script. The
 verification mode does not need Git and does not extract any files.
+All actions accept an explicit Python 3.10+ path to bypass automatic discovery.
+.EXAMPLE
+.\scripts\review-kit.ps1 -Action compare -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -Source $Production -ValidationCommit $GpuPin
+
+Compare local committed code, dependency manifests and the idle source's last
+checkpoint. This needs the Git checkout but not the USB or GPU environment.
 #>
 param(
     [Parameter(Mandatory)]
@@ -15,40 +21,58 @@ param(
     [Parameter(Mandatory)]
     [string]$Archive,
     [string[]]$RequireAncestor = @(),
-    [ValidateSet("build", "verify")]
+    [ValidateSet("build", "verify", "compare")]
     [string]$Action = "build",
-    [string]$ExpectedSha256
+    [string]$ExpectedSha256,
+    [string]$Source,
+    [string]$ValidationCommit,
+    [string]$PythonExecutable
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -eq "verify") {
+if ($Action -eq "compare") {
+    if (-not $Source -or -not $ValidationCommit -or -not $ExpectedSha256 -or $RequireAncestor.Count) {
+        throw "Compare requires Source, ValidationCommit and ExpectedSha256, without RequireAncestor."
+    }
+}
+elseif ($Source -or $ValidationCommit) {
+    throw "Source and ValidationCommit are valid only for compare."
+}
+elseif ($Action -eq "verify") {
     if (-not $ExpectedSha256 -or $RequireAncestor.Count) {
         throw "Verify requires ExpectedSha256 and does not accept RequireAncestor."
     }
 }
 elseif ($PSBoundParameters.ContainsKey("ExpectedSha256")) {
-    throw "ExpectedSha256 is valid only for verify."
+    throw "ExpectedSha256 is valid only for verify and compare."
 }
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $Prefix = @()
-if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $Python = "py"
-        $Prefix = @("-3")
+if ($PSBoundParameters.ContainsKey("PythonExecutable")) {
+    if ([string]::IsNullOrWhiteSpace($PythonExecutable) -or
+        -not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
+        throw "PythonExecutable must point to an existing Python executable."
     }
-    elseif (Get-Command python -ErrorAction SilentlyContinue) {
-        $Python = "python"
+    $Python = (Resolve-Path -LiteralPath $PythonExecutable).ProviderPath
+}
+elseif (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+    $Launcher = Get-Command -Name py,python -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $Launcher) {
+        throw "Pass -PythonExecutable for Python 3.10+. Building and comparing also require Git."
     }
-    else {
-        throw "Python 3.10+ is required. Git is needed only to build a code ZIP."
-    }
+    $Python = $Launcher.Source
+    if ($Launcher.Name -in @("py", "py.exe")) { $Prefix = @("-3") }
 }
 $Arguments = @(
-    "-B", (Join-Path $Root "review_kit.py"), "--action", $Action.ToLowerInvariant(),
+    "-B", "-s", "-E", (Join-Path $Root "review_kit.py"), "--action", $Action.ToLowerInvariant(),
     "--commit", $Commit, "--archive", $Archive
 )
 if ($ExpectedSha256) { $Arguments += @("--expected-sha256", $ExpectedSha256) }
+if ($Action -eq "compare") {
+    $Arguments += @("--source", $Source, "--validation-commit", $ValidationCommit)
+}
 foreach ($Ancestor in $RequireAncestor) {
     $Arguments += @("--require-ancestor", $Ancestor)
 }

@@ -2,11 +2,12 @@
 .SYNOPSIS
 Prepare, verify, export, or restore a local workstation snapshot.
 .EXAMPLE
-.\scripts\transfer.ps1 -Action source-check -Source C:\Projects\hometown-3080
+.\scripts\transfer.ps1 -Action source-check -Source C:\Projects\hometown-3080 -PythonExecutable $Python
 
 Check a stopped source's portable inventory and SQLite without connecting the
 store. This does not scan credentials or approve a snapshot. Run prepare with
 the original store before transferring.
+All actions accept an explicit Python 3.10+ path to bypass automatic discovery.
 .EXAMPLE
 .\scripts\transfer.ps1 -Action prepare -Source C:\Projects\hometown-3080 -Store E:\HometownXR-store
 
@@ -34,7 +35,8 @@ param(
     [string]$Source,
     [string]$ExpectedSha256,
     [string]$SnapshotReceipt,
-    [switch]$Apply
+    [switch]$Apply,
+    [string]$PythonExecutable
 )
 
 $ErrorActionPreference = "Stop"
@@ -79,19 +81,23 @@ if ($Apply -and $Action -notin @("export", "import")) {
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $PrefixArguments = @()
-if (-not (Test-Path -LiteralPath $Python)) {
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $Python = "py"
-        $PrefixArguments = @("-3")
+if ($PSBoundParameters.ContainsKey("PythonExecutable")) {
+    if ([string]::IsNullOrWhiteSpace($PythonExecutable) -or
+        -not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
+        throw "PythonExecutable must point to an existing Python executable."
     }
-    elseif (Get-Command python -ErrorAction SilentlyContinue) {
-        $Python = "python"
-    }
-    else {
-        throw "Install Python 3.10+ to transfer snapshots. No GPU environment is required."
-    }
+    $Python = (Resolve-Path -LiteralPath $PythonExecutable).ProviderPath
 }
-$Arguments = @("-B", (Join-Path $Root "portable_transfer.py"), "transfer", $Action)
+elseif (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+    $Launcher = Get-Command -Name py,python -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $Launcher) {
+        throw "Pass -PythonExecutable for Python 3.10+. No GPU environment is required."
+    }
+    $Python = $Launcher.Source
+    if ($Launcher.Name -in @("py", "py.exe")) { $PrefixArguments = @("-3") }
+}
+$Arguments = @("-B", "-s", "-E", (Join-Path $Root "portable_transfer.py"), "transfer", $Action)
 if ($Store) { $Arguments += @("--store", $Store) }
 if ($Destination) { $Arguments += @("--destination", $Destination) }
 if ($Path) { $Arguments += @("--path", $Path) }

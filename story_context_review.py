@@ -18,6 +18,23 @@ MAX_REPORT_BYTES = 4 * 1024**2
 BOUNDARIES = ("context_limit", "character_limit", "structural_boundary", "document_start", "document_end")
 
 
+def recorded_captures(row: dict) -> list[dict]:
+    """Only the primary capture and the same URL's recorded duplicates are eligible."""
+    primary = {key: row.get(key) for key in CAPTURE_FIELDS}
+    captures = [primary]
+    seen = {(primary["crawl_id"], primary["warc_date"])}
+    for item in row.get("captures") or []:
+        capture = {key: item.get(key) for key in CAPTURE_FIELDS}
+        identity = (capture["crawl_id"], capture["warc_date"])
+        if (
+            capture["url"] == primary["url"] and identity not in seen
+            and all(isinstance(value, str) and value for value in capture.values())
+        ):
+            captures.append(capture)
+            seen.add(identity)
+    return captures
+
+
 def load_context_report(path: str | Path) -> dict[str, dict]:
     """Read one bounded, explicitly chosen local context-preview report."""
     with Path(path).open("rb") as handle:
@@ -77,7 +94,11 @@ def _archive_details(archive: object, row: dict) -> dict | None:
             return None
     else:
         return None
-    return {"kind": kind, "filename": filename, "raw_payload_sha256": digest}
+    return {
+        "kind": kind, "filename": filename, "raw_payload_sha256": digest,
+        "timestamp": archive["timestamp"],
+        **{key: archive[key] for key in ("offset", "length") if type(archive.get(key)) is int},
+    }
 
 
 def _matched_excerpt(excerpt: object, accepted: str) -> dict | None:
@@ -138,10 +159,12 @@ def _matched_excerpt(excerpt: object, accepted: str) -> dict | None:
 def context_for_story(preview: dict, row: dict, quality: dict) -> dict:
     """Bind the saved preview to the current accepted passage and exact capture."""
     accepted = (row.get("seed") or {}).get("paragraph")
+    captures = recorded_captures(row)
+    checked = preview.get("checked_capture", preview.get("capture"))
     if (
         not isinstance(accepted, str) or not accepted.strip()
         or preview.get("accepted_match_paragraph") != accepted
-        or preview.get("capture") != {key: row.get(key) for key in CAPTURE_FIELDS}
+        or preview.get("capture") != captures[0] or checked not in captures
         or preview.get("before") != {key: quality[key] for key in BASELINE_FIELDS}
     ):
         return {"status": "stale_report"}
@@ -155,8 +178,12 @@ def context_for_story(preview: dict, row: dict, quality: dict) -> dict:
         if type(occurrences) is int and occurrences >= 0:
             result["matching_occurrences"] = occurrences
         return result
-    archive = _archive_details(preview.get("archive"), row)
+    archive = _archive_details(preview.get("archive"), checked)
     excerpt = _matched_excerpt(preview.get("proposed_excerpt"), accepted)
     if archive is None or excerpt is None:
         return {"status": "invalid_excerpt"}
-    return {"status": status, "archive": archive, "excerpt": excerpt}
+    return {
+        "status": status, "archive": archive, "excerpt": excerpt,
+        "capture": checked, "alternate": checked != captures[0],
+        "source_text_sha256": preview["proposed_excerpt"]["source_text_sha256"],
+    }

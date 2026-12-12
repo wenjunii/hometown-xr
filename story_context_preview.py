@@ -23,7 +23,7 @@ from warcio.exceptions import ArchiveLoadFailed
 from config import CC_BASE_URL, PASSAGE_MAX_CHARS, PASSAGE_MAX_PARAGRAPHS
 from full_source_recovery import extract_visible_document
 from story_context import expand_story_window
-from story_context_review import BASELINE_FIELDS
+from story_context_review import BASELINE_FIELDS, context_for_story, load_context_report
 from story_review import DEFAULT_STORY_EXPORT, DEFAULT_STORY_REVIEWS, build_quality_review_report
 from text_normalization import normalize_extracted_text
 
@@ -392,6 +392,38 @@ def _fetch_selection(queue: list[dict], limit: int) -> set[str]:
     return set(list(dict.fromkeys([*leaders.values(), *(row["story_id"] for row in queue)]))[:limit])
 
 
+def _resume(queue: list[dict], paths: tuple[str | Path, ...]) -> dict[str, dict]:
+    """Carry forward checked rows only after rebinding them to the current exports."""
+    by_id = {row["story_id"]: row for row in queue}
+    previous = {}
+    for path in paths:
+        for story_id, item in load_context_report(path).items():
+            if item["status"] == "not_fetched":
+                continue
+            row = by_id.get(story_id)
+            if row is None:
+                raise ValueError("checked story is outside this queue; reuse the report's filters and page")
+            source = {**row["capture"], "captures": row["captures"],
+                      "seed": {"paragraph": row["accepted_match_paragraph"]}}
+            status = context_for_story(item, source, row)["status"]
+            if status in {"stale_report", "invalid_excerpt"}:
+                raise ValueError(f"cannot resume {status}; start a fresh preview")
+            old = previous.get(story_id, {})
+            if old.get("status") == "review_candidate":
+                continue
+            tried = list(old.get("tried_captures", []))
+            history = item.get("tried_captures", [])
+            if not isinstance(history, list) or len(history) > len(row["captures"]):
+                raise ValueError("invalid capture history")
+            for checked in [*history, item.get("checked_capture", item["capture"])]:
+                if checked not in row["captures"]:
+                    raise ValueError("capture history is not in the local export")
+                if checked not in tried:
+                    tried.append(checked)
+            previous[story_id] = {**item, "tried_captures": tried}
+    return previous
+
+
 def build_context_preview(
     export_path: str | Path = DEFAULT_STORY_EXPORT,
     *,
@@ -403,6 +435,9 @@ def build_context_preview(
     fetch_limit: int = 0,
     fetch_story_ids: tuple[str, ...] = (),
     fallback_limit: int = 0,
+    resume_reports: tuple[str | Path, ...] = (),
+    include_gaps: bool = False,
+    alternate_captures: bool = False,
 ) -> dict:
     if not 0 <= fetch_limit <= MAX_FETCHES:
         raise ValueError(f"fetch limit must be between 0 and {MAX_FETCHES}")
@@ -411,27 +446,54 @@ def build_context_preview(
     quality = build_quality_review_report(
         export_path, short_export_path=short_export_path, reviews_path=reviews_path,
         language=language, issue="insufficient_context", offset=offset, limit=limit,
+        include_gaps=include_gaps, include_captures=True,
     )
     queue = quality["queue"]
     requested = set(fetch_story_ids)
     if len(requested) > fetch_limit or not requested <= {row["story_id"] for row in queue}:
         raise ValueError("requested story IDs must be in the preview queue and fit the fetch limit")
-    selected = requested or _fetch_selection(queue, fetch_limit)
+    previous = _resume(queue, resume_reports)
+    pending = {}
+    for row in queue:
+        story_id = row["story_id"]
+        prior = previous.get(story_id, {})
+        if prior.get("status") == "review_candidate":
+            if story_id in requested:
+                raise ValueError("cannot retry an already recovered candidate")
+            continue
+        captures = row.get("captures", [row["capture"]])
+        choices = captures if alternate_captures else captures[:1]
+        target = next((c for c in choices if c not in prior.get("tried_captures", [])), None)
+        if target or story_id in requested:
+            pending[story_id] = target or row["capture"]
+    # Do not spend a limited batch on duplicate dates before untried stories.
+    untried = [row for row in queue if row["story_id"] not in previous]
+    selected = requested or _fetch_selection(untried, fetch_limit)
+    if not requested and len(selected) < fetch_limit:
+        alternatives = [row for row in queue if row["story_id"] in previous and row["story_id"] in pending]
+        selected.update(_fetch_selection(alternatives, fetch_limit - len(selected)))
     rows = []
     counts = Counter()
     archive_kinds = Counter()
     attempted = 0
+    alternate_attempts = 0
     fallback_attempts = 0
     with requests.Session() as session:
         for row in queue:
-            result = {"status": "not_fetched"}
-            if row["story_id"] in selected:
+            story_id = row["story_id"]
+            result = previous.get(story_id, {"status": "not_fetched"})
+            if story_id in selected:
+                capture = pending[story_id]
+                alternate_attempts += capture != row["capture"]
+                tried = list(result.get("tried_captures", []))
+                if capture not in tried:
+                    tried.append(capture)
                 attempted += 1
                 logger.info("Checking exact archived capture %d/%d", attempted, len(selected))
                 document = None
                 retrieval = {}
                 try:
-                    document = fetch_exact_document(session, row["capture"])
+                    document = fetch_exact_document(session, capture)
                 except _ARCHIVE_ERRORS as exc:
                     retrieval["primary_error"] = _fetch_reason(exc)
                     result = {"status": "archive_unavailable", "reason": retrieval["primary_error"]}
@@ -439,23 +501,26 @@ def build_context_preview(
                         fallback_attempts += 1
                         logger.info("Checking recorded WET file %d/%d", fallback_attempts, fallback_limit)
                         try:
-                            document = fetch_recorded_wet_document(session, row["capture"])
+                            document = fetch_recorded_wet_document(session, capture)
                         except _ARCHIVE_ERRORS as fallback_exc:
                             retrieval["fallback_error"] = _fetch_reason(fallback_exc)
                 if document is not None:
                     result = preview_window(row, document)
                     result["archive"] = document["archive"]
-                    archive_kinds[document["archive"]["kind"]] += 1
+                result.update(checked_capture=capture, tried_captures=tried)
                 if retrieval:
                     result["retrieval"] = retrieval
+            if "archive" in result:
+                archive_kinds[result["archive"]["kind"]] += 1
             counts[result["status"]] += 1
             rows.append({
+                **result,
                 "story_id": row["story_id"],
                 "match_numbers": row["match_numbers"],
                 "capture": row["capture"],
                 "accepted_match_paragraph": row["accepted_match_paragraph"],
                 "before": {key: row[key] for key in BASELINE_FIELDS},
-                **result,
+                "largest_gap_paragraphs": row.get("largest_gap_paragraphs", 0),
             })
     return {
         "schema_version": 1,
@@ -464,6 +529,10 @@ def build_context_preview(
         "contains_source_text": True,
         "eligible": quality["queue_total"],
         "selected": len(rows),
+        "resumed": len(previous),
+        "unattempted": counts.get("not_fetched", 0),
+        "with_gaps": sum(row["largest_gap_paragraphs"] > 0 for row in rows),
+        "alternate_attempts": alternate_attempts,
         "fetch_attempts": len(selected),
         "fallback_attempts": fallback_attempts,
         "verified_archive_kinds": dict(sorted(archive_kinds.items())),

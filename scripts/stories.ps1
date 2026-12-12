@@ -5,8 +5,10 @@ Inspect, enrich, export, or review stories from accepted source passages.
 Quality reads existing structured exports and review decisions without
 restoring story packs, changing labels, or rewriting source text. Serve uses
 port 8771 by default. With -ContextReport, it compares a saved preview offline,
-with review and export writes disabled. These read-only actions can use an
-existing project environment with -PythonExecutable from a code-only checkout.
+with normal review and export writes disabled. ApprovalDirectory opts into
+separate private decisions and recovered exports. PythonExecutable can reuse
+an existing project environment from a code-only checkout. Relative review
+paths are resolved from the directory where you invoke this script.
 .EXAMPLE
 .\scripts\stories.ps1 -Action quality -Language en -Issue insufficient_context -Limit 20
 
@@ -17,7 +19,7 @@ Show a read-only queue for English excerpts with insufficient context.
 Check five exact archived captures and write a new private review report.
 Does not expand saved stories, run an LLM, or change filter decisions.
 .EXAMPLE
-.\scripts\stories.ps1 -Action context-preview -Limit 35 -FetchLimit $FailedIds.Count -FetchStoryId $FailedIds -FallbackLimit 1
+.\scripts\stories.ps1 -Action context-preview -Limit 35 -ResumeReport C:\Private\first.json -FetchLimit $FailedIds.Count -FetchStoryId $FailedIds -FallbackLimit 1 -Report C:\Private\retry.json
 
 Retry queued story IDs from a prior private report and allow one bounded
 recorded WET scan. See the README for loading the IDs.
@@ -25,6 +27,10 @@ recorded WET scan. See the README for loading the IDs.
 .\scripts\stories.ps1 -Action serve -ContextReport 'C:\Private\context-preview.json' -OpenBrowser
 
 Compare saved and recovered excerpts locally without downloading or saving reviews.
+.EXAMPLE
+.\scripts\stories.ps1 -Action context-preview -IncludeGaps -Limit 100 -ResumeReport C:\Private\first.json -FetchLimit 5 -AlternateCaptures -Report C:\Private\second.json
+
+Resume checked rows and allow only other recorded dates of the identical URL.
 #>
 param(
     [ValidateSet(
@@ -80,8 +86,15 @@ param(
 
     [string]$Report,
 
+    [string[]]$ResumeReport,
+    [switch]$IncludeGaps,
+    [switch]$AlternateCaptures,
+
     [ValidateNotNullOrEmpty()]
     [string]$ContextReport,
+
+    [ValidateNotNullOrEmpty()]
+    [string]$ApprovalDirectory,
 
     [ValidateRange(0, 2147483647)]
     [int]$Offset = 0,
@@ -132,6 +145,9 @@ $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $LockPath = Join-Path $Root "data\.crawler.lock"
 $StopPath = Join-Path $Root "data\.story-stop-request.json"
 $ContextComparison = $Action -eq "serve" -and $ContextReport
+if ($ApprovalDirectory -and -not $ContextComparison) {
+    throw "ApprovalDirectory requires -Action serve with -ContextReport."
+}
 $ReadOnlyStoryAction = $Action -in @("quality", "context-preview") -or $ContextComparison
 if ($ContextReport -and $Action -ne "serve") {
     throw "ContextReport is valid only with -Action serve."
@@ -203,9 +219,10 @@ if ($Issue -and $Action -ne "quality") {
 }
 if (
     ($PSBoundParameters.ContainsKey("FetchLimit") -or $FetchStoryId -or
-        $PSBoundParameters.ContainsKey("FallbackLimit") -or $Report) -and $Action -ne "context-preview"
+        $PSBoundParameters.ContainsKey("FallbackLimit") -or $Report -or
+        $ResumeReport -or $IncludeGaps -or $AlternateCaptures) -and $Action -ne "context-preview"
 ) {
-    throw "FetchLimit, FetchStoryId, FallbackLimit, and Report require -Action context-preview."
+    throw "Fetch, fallback, report and recovery options require -Action context-preview."
 }
 if ($Action -eq "context-preview") {
     if ($FetchStoryId -and $FetchLimit -eq 0) {
@@ -309,6 +326,21 @@ public static class HometownXrStoryCtrlC
 "@
 }
 
+# Resolve private paths before Push-Location. Reports and review ledgers may
+# not exist yet, so Resolve-Path would reject legitimate new destinations.
+if ($ReadOnlyStoryAction) {
+    $Paths = $ExecutionContext.SessionState.Path
+    if ($Export) { $Export = $Paths.GetUnresolvedProviderPathFromPSPath($Export) }
+    if ($ShortExport) { $ShortExport = $Paths.GetUnresolvedProviderPathFromPSPath($ShortExport) }
+    if ($Reviews) { $Reviews = $Paths.GetUnresolvedProviderPathFromPSPath($Reviews) }
+    if ($Report) { $Report = $Paths.GetUnresolvedProviderPathFromPSPath($Report) }
+    if ($ContextReport) { $ContextReport = $Paths.GetUnresolvedProviderPathFromPSPath($ContextReport) }
+    if ($ApprovalDirectory) { $ApprovalDirectory = $Paths.GetUnresolvedProviderPathFromPSPath($ApprovalDirectory) }
+    $ResumeReport = @(foreach ($Previous in $ResumeReport) {
+        $Paths.GetUnresolvedProviderPathFromPSPath($Previous)
+    })
+}
+
 $Arguments = @((Join-Path $Root "main.py"), "stories", $Action)
 if ($Action -in @("status", "plan", "enrich")) {
     if ($All) {
@@ -381,6 +413,7 @@ if ($Action -eq "serve") {
     }
     if ($ContextComparison) {
         $Arguments = @("-B") + $Arguments + @("--context-report", $ContextReport)
+        if ($ApprovalDirectory) { $Arguments += @("--approval-dir", $ApprovalDirectory) }
         if ($Export) { $Arguments += @("--export", $Export) }
         if ($ShortExport) { $Arguments += @("--short-export", $ShortExport) }
         if ($Reviews) { $Arguments += @("--reviews", $Reviews) }
@@ -406,6 +439,9 @@ if ($Action -in @("quality", "context-preview")) {
         $Arguments += @("--fetch-limit", $FetchLimit, "--fallback-limit", $FallbackLimit)
         foreach ($StoryId in $FetchStoryId) { $Arguments += @("--fetch-story-id", $StoryId) }
         if ($Report) { $Arguments += @("--report", $Report) }
+        foreach ($Previous in $ResumeReport) { $Arguments += @("--resume-report", $Previous) }
+        if ($IncludeGaps) { $Arguments += "--include-gaps" }
+        if ($AlternateCaptures) { $Arguments += "--alternate-captures" }
     }
 }
 Push-Location $Root
