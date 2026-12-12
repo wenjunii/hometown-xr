@@ -232,6 +232,10 @@ def test_quality_cli_does_not_access_story_packs(tmp_path, monkeypatch, capsys):
     assert list(tmp_path.iterdir()) == [source]
 
 
+# Cold Windows PowerShell startup plus Python imports can exceed 30 seconds.
+WRAPPER_TIMEOUT = 90 if sys.platform == "win32" else 30
+
+
 def test_quality_wrapper_reuses_python_without_changing_input(tmp_path):
     pwsh = shutil.which("pwsh")
     if not pwsh:
@@ -243,13 +247,13 @@ def test_quality_wrapper_reuses_python_without_changing_input(tmp_path):
     _write_export(source)
     before = source.read_bytes()
 
-    args = [pwsh, "-NoProfile", "-File", str(script), "-PythonExecutable", sys.executable]
+    args = [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script), "-PythonExecutable", sys.executable]
     run = subprocess.run(
         [*args, "-Action", "quality", "-Export", str(source), "-Reviews", str(reviews), "-Limit", "1"],
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=WRAPPER_TIMEOUT,
     )
 
     assert run.returncode == 0, run.stderr
@@ -259,7 +263,30 @@ def test_quality_wrapper_reuses_python_without_changing_input(tmp_path):
     assert source.read_bytes() == before and not reviews.exists()
 
     rejected = subprocess.run(
-        [*args, "-Action", "export"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+        [*args, "-Action", "export"], cwd=tmp_path, capture_output=True, text=True, timeout=WRAPPER_TIMEOUT
     )
     assert rejected.returncode != 0
     assert "PythonExecutable is valid only with -Action quality" in rejected.stderr
+
+
+def test_preview_wrapper_resolves_private_paths_from_callers_directory(tmp_path):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is not installed")
+    root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "saved excerpts.jsonl.gz"
+    _write_export(source)
+    args = [
+        pwsh, "-NoProfile", "-NonInteractive", "-File", str(root / "scripts" / "stories.ps1"),
+        "-PythonExecutable", sys.executable, "-Action", "context-preview",
+        "-Export", source.name, "-Reviews", "private reviews.jsonl", "-IncludeGaps",
+    ]
+    for name, previous in (("first report.json", []), ("next.json", ["-ResumeReport", "first report.json"])):
+        run = subprocess.run(
+            [*args, *previous, "-Report", name], cwd=tmp_path,
+            capture_output=True, text=True, timeout=WRAPPER_TIMEOUT,
+        )
+        assert run.returncode == 0, run.stderr
+        report = json.loads((tmp_path / name).read_text(encoding="utf-8"))
+        assert report["fetch_attempts"] == 0 and report["unattempted"] == 2
+    assert not (tmp_path / "private reviews.jsonl").exists()

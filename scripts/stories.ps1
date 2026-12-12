@@ -7,7 +7,8 @@ restoring story packs, changing labels, or rewriting source text. Serve uses
 port 8771 by default. With -ContextReport, it compares a saved preview offline,
 with normal review and export writes disabled. ApprovalDirectory opts into
 separate private decisions and recovered exports. PythonExecutable can reuse
-an existing project environment from a code-only checkout.
+an existing project environment from a code-only checkout. Relative review
+paths are resolved from the directory where you invoke this script.
 .EXAMPLE
 .\scripts\stories.ps1 -Action quality -Language en -Issue insufficient_context -Limit 20
 
@@ -18,7 +19,7 @@ Show a read-only queue for English excerpts with insufficient context.
 Check five exact archived captures and write a new private review report.
 Does not expand saved stories, run an LLM, or change filter decisions.
 .EXAMPLE
-.\scripts\stories.ps1 -Action context-preview -Limit 35 -FetchLimit $FailedIds.Count -FetchStoryId $FailedIds -FallbackLimit 1
+.\scripts\stories.ps1 -Action context-preview -Limit 35 -ResumeReport C:\Private\first.json -FetchLimit $FailedIds.Count -FetchStoryId $FailedIds -FallbackLimit 1 -Report C:\Private\retry.json
 
 Retry queued story IDs from a prior private report and allow one bounded
 recorded WET scan. See the README for loading the IDs.
@@ -323,6 +324,21 @@ public static class HometownXrStoryCtrlC
     }
 }
 "@
+}
+
+# Resolve private paths before Push-Location. Reports and review ledgers may
+# not exist yet, so Resolve-Path would reject legitimate new destinations.
+if ($ReadOnlyStoryAction) {
+    $Paths = $ExecutionContext.SessionState.Path
+    if ($Export) { $Export = $Paths.GetUnresolvedProviderPathFromPSPath($Export) }
+    if ($ShortExport) { $ShortExport = $Paths.GetUnresolvedProviderPathFromPSPath($ShortExport) }
+    if ($Reviews) { $Reviews = $Paths.GetUnresolvedProviderPathFromPSPath($Reviews) }
+    if ($Report) { $Report = $Paths.GetUnresolvedProviderPathFromPSPath($Report) }
+    if ($ContextReport) { $ContextReport = $Paths.GetUnresolvedProviderPathFromPSPath($ContextReport) }
+    if ($ApprovalDirectory) { $ApprovalDirectory = $Paths.GetUnresolvedProviderPathFromPSPath($ApprovalDirectory) }
+    $ResumeReport = @(foreach ($Previous in $ResumeReport) {
+        $Paths.GetUnresolvedProviderPathFromPSPath($Previous)
+    })
 }
 
 $Arguments = @((Join-Path $Root "main.py"), "stories", $Action)

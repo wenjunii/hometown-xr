@@ -10,6 +10,11 @@ it in an isolated checkout until the existing model-migration gate passes.
 Green CI is not approval to replace a production environment or merge the
 candidate without the required human evaluation and 4090/5090 measurements.
 
+For existing extractions, start with [story recovery and approval](#resume-recovery-and-review)
+or [human filter evaluation](#evaluation). Use [the handoff comparison](#check-for-drift)
+before taking a prepared kit to another PC. GitHub sync covers code, tests,
+scripts and documentation only. Keep private reports and decisions outside Git.
+
 ## Prepared GPU Validation
 
 The 2026-11-10 validation kit pins runtime commit
@@ -1092,8 +1097,10 @@ original paragraph breaks within that match. It never selects a different
 date or similar-looking passage. Unavailable, ambiguous, or still-short
 captures stay unresolved. The report is private and review-only: it does not
 replace stories, change filters, or count as human evaluation.
-The `-Report` path must be a new file in an existing directory. Use
-`-PythonExecutable`, `-Export`, and `-Reviews` as above to preview saved exports
+The `-Report` path must be a new file in an existing directory. Relative
+review paths passed to the PowerShell scripts resolve from the folder
+where you run the command. Keep reports in a private folder outside the checkout.
+Pass `-PythonExecutable`, `-Export`, and `-Reviews` as above to preview saved exports
 from a separate code checkout.
 
 Open a saved private report in Story Explorer without fetching again:
@@ -1126,9 +1133,9 @@ Only open reports you generated or obtained from a trusted local source. The
 comparison checks the saved report against the exports; it does not contact
 Common Crawl to independently authenticate the report.
 
-Comparison mode is localhost-only and read-only by default. It does not download files,
-restore story packs, save review decisions, or replace or export stories. Stop
-the server with Ctrl+C. Keep reports and research data off GitHub.
+Comparison mode is localhost-only. It never downloads files, restores story
+packs or changes saved stories. Without `-ApprovalDirectory` it is read-only.
+Stop the server with Ctrl+C. Keep reports and research data off GitHub.
 
 Transient index or range errors get at most one retry within the existing
 request budget. To retry only specific unresolved stories, pass their IDs
@@ -1137,11 +1144,12 @@ selected queue page and fit `-FetchLimit`. Reuse the exports, language, offset,
 and limit from the previous preview. For a 35-row preview:
 
 ```powershell
-$Previous = Get-Content -LiteralPath 'C:\Private\hometown-context-preview.json' -Raw | ConvertFrom-Json
+$PreviousPath = 'C:\Private\hometown-context-preview.json'
+$Previous = Get-Content -LiteralPath $PreviousPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $FailedIds = @($Previous.previews | Where-Object status -eq 'archive_unavailable' |
     Select-Object -First 4 -ExpandProperty story_id)
 if (-not $FailedIds.Count) { throw 'No unavailable captures in the previous report.' }
-.\scripts\stories.ps1 -Action context-preview -Limit 35 -FetchLimit $FailedIds.Count `
+.\scripts\stories.ps1 -Action context-preview -Limit 35 -ResumeReport $PreviousPath -FetchLimit $FailedIds.Count `
   -FetchStoryId $FailedIds -FallbackLimit 1 -Report 'C:\Private\context-retry.json'
 ```
 
@@ -1565,9 +1573,12 @@ Representative holdout rows are blind in both browser and terminal. The
 browser removes model and sampling metadata and mixes blind rows in stable
 order. Prediction filters are for tuning only. Use `-Port` if needed.
 
-From a separate code checkout, point at an existing private annotation sample:
+From a separate code checkout, point at an existing private JSONL sample.
+Use a working copy if production annotations must stay unchanged. Replace the
+example paths with the interpreter and sample on this PC:
 
 ```powershell
+$CandidatePython = 'C:\HometownXR\validated\.venv\Scripts\python.exe'
 $Sample = @{ Annotations = 'C:\Private\annotations.jsonl'; PythonExecutable = $CandidatePython }
 .\scripts\evaluation.ps1 -Action check @Sample
 .\scripts\evaluation.ps1 -Action serve @Sample -OpenBrowser
