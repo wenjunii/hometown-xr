@@ -16,7 +16,7 @@ import stat
 import tempfile
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -174,17 +174,21 @@ def _scan(path: Path, name: str) -> None:
             tail = chunk[-8192:]
 
 
+def _check_database_state(connection: sqlite3.Connection) -> None:
+    if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise ValueError("database integrity check failed")
+    active = connection.execute(
+        "SELECT COUNT(*) FROM processing_state WHERE status = 'processing'"
+    ).fetchone()[0]
+    if active:
+        raise ValueError("database still contains active source leases; stop/recover first")
+
+
 def _check_database(path: Path) -> None:
     logger.info("Checking database integrity and scanning stored text...")
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     try:
-        if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-            raise ValueError("database integrity check failed")
-        active = connection.execute(
-            "SELECT COUNT(*) FROM processing_state WHERE status = 'processing'"
-        ).fetchone()[0]
-        if active:
-            raise ValueError("database still contains active source leases; stop/recover first")
+        _check_database_state(connection)
         # Read typed values rather than serializing every row back into SQL.
         # Binary values must not suppress assignment scanning in adjacent text.
         batch = bytearray()
@@ -808,6 +812,54 @@ def _require_idle_source(root: Path) -> None:
         raise ValueError("release the existing Git workstation lease before preparing the handoff")
 
 
+def _require_checkpointed_source(root: Path, database: Path) -> None:
+    _require_idle_source(root)
+    if (root / OWNER).exists():
+        raise ValueError("release the existing folder workstation lease before checking the source")
+    for suffix, label in (("-wal", "WAL"), ("-journal", "rollback journal")):
+        try:
+            sidecar = database.with_name(database.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            sidecar.st_size or not stat.S_ISREG(sidecar.st_mode)
+            or getattr(sidecar, "st_file_attributes", 0) & 0x400
+        ):
+            raise ValueError(f"source database has a pending {label}; close writers and recover normally first")
+
+
+def check_source_handoff(root: Path) -> dict:
+    """Check an idle source locally, without opening a store or certifying a transfer."""
+    root = root.resolve()
+    database = root / "data/progress.db"
+    _require_checkpointed_source(root, database)
+    if not database.is_file():
+        raise ValueError("the source project must have a local progress database")
+    logger.info("Checking portable source inventory without accessing the snapshot store")
+    files = inventory(root)
+    _require_checkpointed_source(root, database)
+    # Immutable SQLite avoids writing journal sidecars; it must not ignore an active WAL.
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+        _check_database_state(connection)
+    _require_checkpointed_source(root, database)
+    if inventory(root) != files:
+        raise ValueError("source changed during the local check; stop all writers and retry")
+    _require_checkpointed_source(root, database)
+    return {
+        "action": "source-check",
+        "applied": False,
+        "source": {
+            "inventory_stable": True,
+            "scanned_files": len(files),
+            "bytes": sum(row["size"] for row in files.values()),
+            "database_quick_check": "ok",
+        },
+        "credentials_scanned": False,
+        "snapshot_verified": False,
+        "full_prepare_required": True,
+    }
+
+
 def prepare_handoff(
     root: Path,
     store: str | Path | None = None,
@@ -914,6 +966,8 @@ def register_parser(subparsers):
     prepare.add_argument("--source", type=Path, help="Use an existing source checkout without changing it.")
     prepare.add_argument("--store", type=Path)
     prepare.add_argument("--snapshot-receipt", type=Path, help="Write a new private receipt only if ready.")
+    source_check = commands.add_parser("source-check", help="check source inventory and SQLite without a store")
+    source_check.add_argument("--source", type=Path, help="Use an existing source checkout without changing it.")
     verify = commands.add_parser("verify")
     verify.add_argument("--path", type=Path, required=True)
     commands.add_parser("check", help="scan portable files locally without Git or a network")
@@ -929,6 +983,8 @@ def execute(args, root: Path) -> dict:
         )
     if args.transfer_command == "prepare":
         return prepare_handoff(args.source or root, args.store, snapshot_receipt=args.snapshot_receipt)
+    if args.transfer_command == "source-check":
+        return check_source_handoff(args.source or root)
     if args.transfer_command == "verify":
         return verify_snapshot(args.path)
     if args.transfer_command == "check":

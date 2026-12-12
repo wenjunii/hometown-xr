@@ -2,8 +2,11 @@ import gzip
 import json
 import sqlite3
 import stat
+import subprocess
+import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -46,6 +49,98 @@ def test_dry_run_does_not_create_store_or_change_project(project, tmp_path):
     assert not store.exists()
     assert not (project / transfer.CONFIG).exists()
     assert transfer.inventory(project) == before
+
+
+def test_source_check_never_checks_the_store_or_scans_credentials(project, monkeypatch):
+    config = project / transfer.CONFIG
+    config.write_text("not a store configuration", encoding="utf-8")
+    before = transfer.inventory(project)
+    entries = set(project.rglob("*"))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A source-only check must not access a snapshot or scan credentials")
+
+    monkeypatch.setattr(transfer, "_store_path", unexpected)
+    monkeypatch.setattr(transfer, "verify_snapshot", unexpected)
+    monkeypatch.setattr(transfer, "scan_content", unexpected)
+
+    report = transfer.check_source_handoff(project)
+
+    assert report["source"] == {
+        "inventory_stable": True,
+        "scanned_files": len(before),
+        "bytes": sum(row["size"] for row in before.values()),
+        "database_quick_check": "ok",
+    }
+    assert report["full_prepare_required"]
+    assert not (report["applied"] or report["credentials_scanned"] or report["snapshot_verified"])
+    assert not {"ready", "snapshot_receipt"} & report.keys()
+    assert transfer.inventory(project) == before
+    assert set(project.rglob("*")) == entries
+    assert config.read_text(encoding="utf-8") == "not a store configuration"
+
+
+@pytest.mark.parametrize(
+    ("marker", "message"),
+    [
+        ("data/.crawler.lock", "stop local writers"),
+        ("data/.workstation-owner.local.json", "Git workstation lease"),
+        (transfer.OWNER, "folder workstation lease"),
+        ("data/progress.db-wal", "pending WAL"),
+        ("data/progress.db-journal", "pending rollback journal"),
+    ],
+)
+def test_source_check_refuses_active_or_uncheckpointed_state(project, marker, message):
+    path = project / marker
+    path.write_bytes(b"active")
+
+    with pytest.raises(ValueError, match=message):
+        transfer.check_source_handoff(project)
+
+    assert path.read_bytes() == b"active"
+
+
+def test_source_check_requires_a_valid_idle_database(project):
+    database = project / "data/progress.db"
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE processing_state SET status = 'processing'")
+    db.close()
+
+    with pytest.raises(ValueError, match="active source leases"):
+        transfer.check_source_handoff(project)
+
+    database.write_bytes(b"not a database")
+    with pytest.raises(sqlite3.DatabaseError):
+        transfer.check_source_handoff(project)
+
+
+def test_source_check_detects_inventory_changes(project, monkeypatch):
+    check_database_state = transfer._check_database_state
+
+    def change_source(connection):
+        check_database_state(connection)
+        (project / "main.py").write_text("# changed during verification\n", encoding="utf-8")
+
+    monkeypatch.setattr(transfer, "_check_database_state", change_source)
+    with pytest.raises(ValueError, match="source changed"):
+        transfer.check_source_handoff(project)
+
+
+def test_source_check_cli_is_read_only_and_has_a_success_exit(tmp_path, project):
+    script = Path(transfer.__file__).resolve()
+    command = [sys.executable, "-B", str(script), "transfer", "source-check", "--source", str(project)]
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=15, check=True)
+    report = json.loads(result.stdout)
+    assert report["source"]["database_quick_check"] == "ok"
+    assert report["full_prepare_required"] and "ready" not in report
+
+    store = tmp_path / "not mounted"
+    result = subprocess.run(
+        [*command, "--store", str(store)], cwd=tmp_path, capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 2
+    assert "unrecognized arguments" in result.stderr
+    assert not store.exists()
 
 
 def test_prepare_verifies_existing_snapshot_without_writing(project, published, monkeypatch):
@@ -404,6 +499,8 @@ def test_shipped_receiver_can_inspect_its_parent_store(published, tmp_path):
         ("import", ["-ExpectedSha256", "oops"], "exactly 64 hexadecimal digits"),
         ("verify", ["-SnapshotReceipt", "unused"], "SnapshotReceipt is valid only with prepare or import"),
         ("import", ["-SnapshotReceipt", "unused", "-ExpectedSha256", "f" * 64], "not both"),
+        ("source-check", ["-Store", "unused"], "Store is valid only with prepare, export, import, or status"),
+        ("source-check", ["-SnapshotReceipt", "unused"], "SnapshotReceipt is valid only with prepare or import"),
     ],
 )
 def test_powershell_transfer_rejects_inapplicable_options(action, arguments, message, tmp_path):
