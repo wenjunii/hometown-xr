@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from config import DATA_DIR, STORIES_DIR
 from deterministic_gzip import gzip_binary_writer
+from story_context_review import CAPTURE_FIELDS, context_for_story, load_context_report
 from story_curation import QUALITY_REVIEW_ISSUES, curate_story_rows, inspect_story_quality
 
 STORY_REVIEW_SCHEMA_VERSION = 1
@@ -166,9 +167,7 @@ def build_quality_review_report(
                 "domain": _domain(row),
                 "semantic_score": seed.get("semantic_score"),
                 "accepted_match_paragraph": seed.get("paragraph", ""),
-                "capture": {
-                    name: row.get(name) for name in ("crawl_id", "source_file", "url", "warc_date")
-                },
+                "capture": {name: row.get(name) for name in CAPTURE_FIELDS},
                 "decision": decision,
                 **check,
             }
@@ -308,10 +307,31 @@ class StoryReviewIndex:
         self,
         export_path: str | Path = DEFAULT_STORY_EXPORT,
         reviews_path: str | Path = DEFAULT_STORY_REVIEWS,
+        *,
+        context_report_path: str | Path | None = None,
+        short_export_path: str | Path | None = None,
     ):
         self.export_path = Path(export_path)
         self.reviews_path = Path(reviews_path)
-        curation = curate_story_rows(load_story_export(self.export_path))
+        self.read_only = context_report_path is not None
+        rows = load_story_export(self.export_path)
+        previews = {}
+        if context_report_path is not None:
+            previews = load_context_report(context_report_path)
+            short = (
+                Path(short_export_path) if short_export_path is not None
+                else self.export_path.with_name("stories_short.jsonl.gz")
+            )
+            if short.resolve() != self.export_path.resolve() and (
+                short_export_path is not None or short.exists()
+            ):
+                rows += load_story_export(short)
+            by_id = {}
+            for row in rows:
+                if row.get("story_id") in previews:
+                    by_id.setdefault(row["story_id"], row)
+            rows = list(by_id.values())
+        curation = curate_story_rows(rows)
         self.curation = {
             key: value for key, value in curation.items() if key != "rows"
         }
@@ -323,6 +343,11 @@ class StoryReviewIndex:
             story_id: inspect_story_quality(row, row["curation"])
             for story_id, row in self.by_id.items()
         }
+        self.context_previews = {
+            story_id: context_for_story(preview, self.by_id[story_id], self.quality[story_id])
+            for story_id, preview in previews.items() if story_id in self.by_id
+        }
+        self.context_report_missing = len(previews) - len(self.context_previews)
         self._search = {
             story_id: " ".join(
                 (
@@ -343,8 +368,9 @@ class StoryReviewIndex:
     def status(self) -> dict:
         reviews = self.reviews()
         decisions = {decision: 0 for decision in STORY_REVIEW_DECISIONS}
-        for review in reviews.values():
-            decision = str(review.get("decision", ""))
+        reviewed = self.by_id.keys() & reviews.keys()
+        for story_id in reviewed:
+            decision = str(reviews[story_id].get("decision", ""))
             if decision in decisions:
                 decisions[decision] += 1
         domains = sorted({_domain(row) for row in self.rows if _domain(row)})
@@ -360,11 +386,11 @@ class StoryReviewIndex:
                 )
             }
         )
-        return {
+        status = {
             "schema_version": STORY_REVIEW_SCHEMA_VERSION,
             "stories": len(self.rows),
-            "reviewed": len(reviews),
-            "unreviewed": len(self.rows) - len(reviews),
+            "reviewed": len(reviewed),
+            "unreviewed": len(self.rows) - len(reviewed),
             "decisions": decisions,
             "languages": languages,
             "domains": domains,
@@ -373,7 +399,14 @@ class StoryReviewIndex:
             "generated_text": False,
             "curation": self.curation,
             "quality_issues": QUALITY_REVIEW_ISSUES,
+            "read_only": self.read_only,
         }
+        if self.read_only:
+            status["context_report"] = {
+                "counts": dict(Counter(preview["status"] for preview in self.context_previews.values())),
+                "missing_stories": self.context_report_missing,
+            }
+        return status
 
     def query(
         self,
@@ -422,7 +455,10 @@ class StoryReviewIndex:
                 continue
             if quality_issue not in ("", "flagged") and quality_issue not in issues:
                 continue
-            rows.append({**_summary(row, review), "quality_issues": issues})
+            summary = {**_summary(row, review), "quality_issues": issues}
+            if self.read_only:
+                summary["context_status"] = self.context_previews[story_id]["status"]
+            rows.append(summary)
         if sort == "quality":
             rows.sort(
                 key=lambda row: (
@@ -458,6 +494,7 @@ class StoryReviewIndex:
         elif sort == "match":
             rows.sort(
                 key=lambda row: (
+                    row.get("context_status") != "review_candidate" if self.read_only else False,
                     row["match_numbers"] or [10**12],
                     row["story_id"],
                 )
@@ -484,6 +521,7 @@ class StoryReviewIndex:
             "quality_review": self.quality[story_id],
             "deterministic_extraction": True,
             "generated_text": False,
+            **({"context_preview": self.context_previews[story_id]} if self.read_only else {}),
         }
 
     def review(
@@ -494,6 +532,8 @@ class StoryReviewIndex:
         notes: str = "",
         reviewer: str = "",
     ) -> dict:
+        if self.read_only:
+            raise ValueError("context comparison is read-only")
         return save_story_review(
             story_id,
             decision,

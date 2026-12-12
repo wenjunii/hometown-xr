@@ -23,6 +23,7 @@ from warcio.exceptions import ArchiveLoadFailed
 from config import CC_BASE_URL, PASSAGE_MAX_CHARS, PASSAGE_MAX_PARAGRAPHS
 from full_source_recovery import extract_visible_document
 from story_context import expand_story_window
+from story_context_review import BASELINE_FIELDS
 from story_review import DEFAULT_STORY_EXPORT, DEFAULT_STORY_REVIEWS, build_quality_review_report
 from text_normalization import normalize_extracted_text
 
@@ -453,11 +454,7 @@ def build_context_preview(
                 "match_numbers": row["match_numbers"],
                 "capture": row["capture"],
                 "accepted_match_paragraph": row["accepted_match_paragraph"],
-                "before": {
-                    key: row[key] for key in (
-                        "contiguous_paragraphs", "contiguous_characters", "contiguous_sentences"
-                    )
-                },
+                "before": {key: row[key] for key in BASELINE_FIELDS},
                 **result,
             })
     return {

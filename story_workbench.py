@@ -7,9 +7,16 @@ import logging
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from story_review import StoryReviewIndex, export_reviewed_stories
+from config import STORY_WORKBENCH_PORT
+from story_review import (
+    DEFAULT_STORY_EXPORT,
+    DEFAULT_STORY_REVIEWS,
+    StoryReviewIndex,
+    export_reviewed_stories,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +78,7 @@ _HTML = """<!doctype html>
     <article class="detail" id="detail">
       <div id="empty" class="empty">
         <h2>No story selected</h2>
+        <p id="emptyContext" hidden></p>
       </div>
       <div id="storyDetail" hidden>
         <div class="detail-head">
@@ -88,8 +96,25 @@ _HTML = """<!doctype html>
           <h3>Nearest semantic reference</h3>
           <p id="concept"></p>
         </section>
-        <section id="passage" class="passage" aria-label="Extracted source story"></section>
-        <section class="review-panel">
+        <div id="comparison" class="comparison">
+          <section class="excerpt-panel" aria-label="Extracted source story">
+            <h3 id="savedTitle" hidden>Saved excerpt</h3>
+            <p id="savedSize" class="excerpt-meta" hidden></p>
+            <div id="passage" class="passage"></div>
+          </section>
+          <section id="recovered" class="excerpt-panel" aria-labelledby="recoveredTitle" hidden>
+            <h3 id="recoveredTitle">Recovered excerpt</h3>
+            <p id="recoveredStatus" class="excerpt-meta" role="status"></p>
+            <p id="recoveredBefore" class="omission" hidden></p>
+            <div id="recoveredPassage" class="passage"></div>
+            <p id="recoveredAfter" class="omission" hidden></p>
+            <details id="archiveDetails" hidden>
+              <summary>Archive details</summary>
+              <dl id="archiveMetadata"></dl>
+            </details>
+          </section>
+        </div>
+        <section id="reviewPanel" class="review-panel">
           <div>
             <h3>Human review</h3>
             <div class="segments" role="group" aria-label="Review decision">
@@ -123,6 +148,14 @@ main{height:calc(100vh - 148px);display:grid;grid-template-columns:370px minmax(
 @media(max-width:720px){body{overflow-x:hidden}header{height:auto;padding:12px 15px;align-items:flex-start;gap:10px}.brand{min-width:0}.brand h1{font-size:20px}.header-status{min-width:0;max-width:150px;align-items:stretch;flex-direction:column;gap:5px}.header-status span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;font-size:11px}.header-status button{padding-left:8px;padding-right:8px}.toolbar{grid-template-columns:minmax(0,1fr) minmax(0,1fr);padding:10px}.toolbar .search{grid-column:1/-1}main{display:block;width:100%;border:0}.results{width:100%;height:52vh;border-right:0;border-bottom:1px solid var(--line)}.story-row,.row-seed,.row-meta span{min-width:0;overflow-wrap:anywhere}.detail{width:100%;padding:20px 16px}.detail-head{display:block}.detail-head a{display:inline-block;margin-top:10px}.metadata{grid-template-columns:1fr}.metadata div{border-right:0;border-bottom:1px solid var(--line)}.segments{display:grid;grid-template-columns:1fr 1fr}.review-panel{display:block}.review-panel>*{margin-bottom:12px}.source-paragraph.seed,.source-paragraph.event{margin-left:0;margin-right:0}}
 @media(min-width:1051px){.toolbar{grid-template-columns:minmax(185px,2fr) repeat(6,minmax(0,1fr))}}
 .quality-flags{margin:16px 0;padding:8px 12px 8px 28px;border-left:3px solid var(--amber);background:var(--amber-soft);color:var(--amber);overflow-wrap:anywhere}
+.comparing{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;border-top:1px solid var(--line);padding-top:16px}
+.comparing .excerpt-panel{min-width:0;overflow-wrap:anywhere}.comparing .excerpt-panel+ .excerpt-panel{border-left:1px solid var(--line);padding-left:24px}
+.excerpt-panel h3{font-size:15px;margin:0 0 3px}.excerpt-meta{margin:0 0 12px;color:var(--muted);font-size:12px}
+.comparing .source-paragraph.seed,.comparing .source-paragraph.event{margin-inline:0;padding:10px 12px}
+.excerpt-panel details{margin-top:12px;border-top:1px solid var(--line);padding-top:10px;color:var(--muted);font-size:12px}.excerpt-panel summary{cursor:pointer}.excerpt-panel dl{margin:8px 0}.excerpt-panel dd{margin:0 0 6px}
+.context-ok{color:var(--green);font-weight:700}.context-state{color:var(--amber);font-weight:700}.context-mode .row-meta{flex-wrap:wrap;overflow-wrap:anywhere}.context-mode .detail-head>div{min-width:0;overflow-wrap:anywhere}.context-mode .evidence p{overflow-wrap:anywhere}
+#export[hidden],#sourceLink[hidden],.review-panel[hidden]{display:none}
+@media(max-width:1080px){.comparing{grid-template-columns:1fr;gap:16px}.comparing .excerpt-panel+ .excerpt-panel{border-left:0;border-top:1px solid var(--line);padding:16px 0 0}}
 """
 
 _JS = """
@@ -133,12 +166,71 @@ function option(select,value,label){const node=document.createElement("option");
 function fillOptions(id,values,allLabel){const select=$(id),current=select.value;select.replaceChildren();option(select,"",allLabel);values.forEach(value=>option(select,value,value));select.value=current}
 function filterQuery(){const query=new URLSearchParams({offset:String(state.offset),limit:String(state.limit),sort:$("sort").value});["search","language","domain","keyword","decision","quality_issue"].forEach(id=>{if($(id).value)query.set(id,$(id).value)});return query}
 function decisionLabel(value){return value==="unreviewed"?"Unreviewed":value[0].toUpperCase()+value.slice(1)}
-function renderStatus(){const s=state.status;$("coverage").textContent=`${s.stories} stories | ${s.reviewed} reviewed | ${s.decisions.selected} selected`;fillOptions("language",s.languages,"All languages");fillOptions("domain",s.domains,"All domains");fillOptions("keyword",s.keywords,"All keywords")}
-function storyButton(row){const button=document.createElement("button");button.type="button";button.className="story-row"+(row.story_id===state.selectedId?" active":"");button.onclick=()=>selectStory(row.story_id);const head=document.createElement("div");head.className="row-head";const matches=document.createElement("span");matches.textContent=`Match ${(row.match_numbers||[]).join(", ")}`;const language=document.createElement("span");language.textContent=row.language;head.append(matches,language);const seed=document.createElement("div");seed.className="row-seed";seed.textContent=row.seed_paragraph||row.excerpt;const meta=document.createElement("div");meta.className="row-meta";const domain=document.createElement("span");domain.textContent=row.domain||"unknown source";const decision=document.createElement("span");decision.className=`decision ${row.decision}`;decision.textContent=decisionLabel(row.decision);meta.append(domain,decision);button.append(head,seed,meta);return button}
+const contextLabels={review_candidate:"Recovered",not_fetched:"Not checked",archive_unavailable:"Archive unavailable",seed_not_verified:"Match unverified",still_short:"Insufficient context",stale_report:"Report out of date",invalid_excerpt:"Excerpt unverified"};
+const boundaryLabels={context_limit:"Context limit",character_limit:"Length limit",structural_boundary:"Section boundary",document_start:"Start of capture",document_end:"End of capture"};
+function renderStatus(){
+  const s=state.status,r=s.context_report;
+  $("export").hidden=s.read_only;
+  document.body.classList.toggle("context-mode",s.read_only);
+  $("coverage").textContent=r?`Read only | ${r.counts.review_candidate||0} recovered${r.missing_stories?` | ${r.missing_stories} not in exports`:""}`:`${s.stories} stories | ${s.reviewed} reviewed | ${s.decisions.selected} selected`;
+  $("sort").options[0].textContent=r?"Recovered first":"Match order";
+  $("emptyContext").hidden=!r;
+  $("emptyContext").textContent=r?.missing_stories?"Some report stories are no longer in these exports.":"No stories match these filters.";
+  fillOptions("language",s.languages,"All languages");fillOptions("domain",s.domains,"All domains");fillOptions("keyword",s.keywords,"All keywords");
+}
+function storyButton(row){const button=document.createElement("button");button.type="button";button.className="story-row"+(row.story_id===state.selectedId?" active":"");button.onclick=()=>selectStory(row.story_id);const head=document.createElement("div");head.className="row-head";const matches=document.createElement("span");matches.textContent=`Match ${(row.match_numbers||[]).join(", ")}`;const language=document.createElement("span");language.textContent=row.language;head.append(matches,language);const seed=document.createElement("div");seed.className="row-seed";seed.textContent=row.seed_paragraph||row.excerpt;const meta=document.createElement("div");meta.className="row-meta";const domain=document.createElement("span");domain.textContent=row.domain||"unknown source";const decision=document.createElement("span");decision.className=`decision ${row.decision}`;decision.textContent=decisionLabel(row.decision);if(row.context_status){decision.className=row.context_status==="review_candidate"?"context-ok":"context-state";decision.textContent=contextLabels[row.context_status]}meta.append(domain,decision);button.append(head,seed,meta);return button}
 function renderList(){const list=$("storyList");list.replaceChildren(...state.rows.map(storyButton));$("resultCount").textContent=`${state.total} ${state.total===1?"story":"stories"}`;const start=state.total?state.offset+1:0,end=Math.min(state.offset+state.limit,state.total);$("pageText").textContent=`${start}-${end}`;$("previous").disabled=state.offset===0;$("next").disabled=state.offset+state.limit>=state.total}
 function addTag(text){const span=document.createElement("span");span.textContent=text;$("tags").appendChild(span)}
 function metadata(label,value){const div=document.createElement("div"),dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=label;dd.textContent=value;div.append(dt,dd);return div}
-function renderPassage(story){const root=$("passage");root.replaceChildren();const omissions=[...(story.omissions||[])].sort((a,b)=>a.after_paragraph_index-b.after_paragraph_index);let omissionIndex=0;(story.paragraphs||[]).forEach(paragraph=>{while(omissionIndex<omissions.length&&omissions[omissionIndex].after_paragraph_index<paragraph.paragraph_index){const omission=document.createElement("div");omission.className="omission";omission.textContent=`${omissions[omissionIndex].paragraph_count} intervening source paragraphs omitted`;root.appendChild(omission);omissionIndex++}const p=document.createElement("p");p.className="source-paragraph";if(paragraph.role==="seed")p.classList.add("seed");if(paragraph.role==="referenced_event")p.classList.add("event");if(paragraph.role==="seed"||paragraph.role==="referenced_event"){const label=document.createElement("span");label.className="role-label";label.textContent=paragraph.role==="seed"?"Accepted filter paragraph":"Referenced source event";p.appendChild(label)}p.appendChild(document.createTextNode(paragraph.text||""));root.appendChild(p)})}
+function renderPassage(root,story,recovered=false){
+  root.replaceChildren();
+  const omissions=[...(story.omissions||[])].sort((a,b)=>a.after_paragraph_index-b.after_paragraph_index);
+  let omissionIndex=0;
+  (story.paragraphs||[]).forEach(paragraph=>{
+    while(omissionIndex<omissions.length&&omissions[omissionIndex].after_paragraph_index<paragraph.paragraph_index){
+      const omission=document.createElement("div");omission.className="omission";
+      omission.textContent=`${omissions[omissionIndex].paragraph_count} intervening source paragraphs omitted`;
+      root.appendChild(omission);omissionIndex++;
+    }
+    const p=document.createElement("p");p.className="source-paragraph";
+    const isSeed=["seed","seed_continuation"].includes(paragraph.role);
+    if(isSeed||paragraph.role==="referenced_event"){
+      p.classList.add(isSeed?"seed":"event");
+      const label=document.createElement("span");label.className="role-label";
+      label.textContent=paragraph.role==="seed_continuation"?"Accepted match (continued)":paragraph.role==="seed"?(recovered?"Contains accepted match":"Accepted filter paragraph"):"Referenced source event";
+      p.appendChild(label);
+    }
+    p.appendChild(document.createTextNode(paragraph.text||""));root.appendChild(p);
+  });
+}
+function excerptSize(story){const count=story.paragraph_count??story.paragraphs?.length??0;return `${count} paragraph${count===1?"":"s"} | ${story.character_count??0} characters`}
+function renderComparison(row){
+  const preview=row.context_preview,story=row.story||{},excerpt=preview?.excerpt;
+  renderPassage($("passage"),story);
+  $("comparison").classList.toggle("comparing",Boolean(preview));
+  $("reviewPanel").hidden=Boolean(preview);
+  ["savedTitle","savedSize","recovered"].forEach(id=>{$(id).hidden=!preview});
+  if(!preview)return;
+  $("savedSize").textContent=excerptSize(story);
+  $("archiveDetails").hidden=!excerpt;
+  $("archiveDetails").open=false;
+  $("archiveMetadata").replaceChildren();
+  $("recoveredBefore").hidden=$("recoveredAfter").hidden=true;
+  renderPassage($("recoveredPassage"),excerpt||{},true);
+  if(!excerpt){
+    const matches=preview.matching_occurrences;
+    const reason=matches===undefined?preview.reason:`${matches} occurrences of the full accepted passage`;
+    $("recoveredStatus").textContent=contextLabels[preview.status]+(reason?` | ${reason}`:"");
+    return;
+  }
+  const archive=preview.archive;
+  $("recoveredStatus").textContent=`${excerptSize(excerpt)} | ${archive.kind==="wet_conversion"?"Recorded WET text":"Extracted WARC text"}`;
+  for(const [id,boundary,index] of [["recoveredBefore",excerpt.boundary_before,excerpt.start_paragraph_index],["recoveredAfter",excerpt.boundary_after,excerpt.end_paragraph_index]]){
+    const node=$(id);node.hidden=false;
+    node.textContent=`Source paragraph ${index+1}${boundaryLabels[boundary]?` | ${boundaryLabels[boundary]}`:""}`;
+  }
+  $("archiveMetadata").append(metadata("Capture date",row.warc_date),metadata("Archive file",archive.filename),metadata("Payload SHA-256",archive.raw_payload_sha256));
+}
 function renderDecision(){document.querySelectorAll("[data-decision]").forEach(button=>button.classList.toggle("active",button.dataset.decision===state.decision))}
 function renderQualityFlags(check){
   const list=$("qualityFlags"), issues=Object.entries(check?.issues||{});
@@ -151,7 +243,7 @@ function renderQualityFlags(check){
   }));
   list.hidden=!issues.length;
 }
-function renderDetail(){const row=state.detail;$("empty").hidden=Boolean(row);$("storyDetail").hidden=!row;if(!row)return;$("tags").replaceChildren();addTag(row.language||"unknown");(row.seed?.matched_keywords||[]).forEach(addTag);addTag(`${row.capture_count||1} capture${row.capture_count===1?"":"s"}`);$("detailTitle").textContent=row.seed?.paragraph||"Source story";$("sourceLink").href=row.url||"#";$("metadata").replaceChildren(metadata("Matches",(row.match_numbers||[]).join(", ")),metadata("Domain",row.domain||"unknown"),metadata("Semantic",String(row.seed?.semantic_score??"n/a")),metadata("Length",`${row.story?.character_count||0} characters`));renderQualityFlags(row.quality_review);$("seed").textContent=row.seed?.paragraph||"";$("concept").textContent=row.seed?.concept_match||"";renderPassage(row.story||{});state.decision=row.review?.decision||"unreviewed";$("notes").value=row.review?.notes||"";$("reviewer").value=row.review?.reviewer||localStorage.getItem("hometownReviewer")||"";renderDecision()}
+function renderDetail(){const row=state.detail;$("empty").hidden=Boolean(row);$("storyDetail").hidden=!row;if(!row)return;$("tags").replaceChildren();addTag(row.language||"unknown");(row.seed?.matched_keywords||[]).forEach(addTag);addTag(`${row.capture_count||1} capture${row.capture_count===1?"":"s"}`);$("detailTitle").textContent=row.seed?.paragraph||"Source story";const source=$("sourceLink");source.hidden=!/^https?:/i.test(row.url||"");source.href=source.hidden?"#":row.url;$("metadata").replaceChildren(metadata("Matches",(row.match_numbers||[]).join(", ")),metadata("Domain",row.domain||"unknown"),metadata("Semantic",String(row.seed?.semantic_score??"n/a")),row.context_preview?metadata("Capture",row.warc_date||"unknown"):metadata("Length",`${row.story?.character_count||0} characters`));renderQualityFlags(row.quality_review);$("seed").textContent=row.seed?.paragraph||"";$("concept").textContent=row.seed?.concept_match||"";renderComparison(row);state.decision=row.review?.decision||"unreviewed";$("notes").value=row.review?.notes||"";$("reviewer").value=row.review?.reviewer||localStorage.getItem("hometownReviewer")||"";renderDecision()}
 async function loadStatus(){
   state.status=await api("/api/status");
   renderStatus();
@@ -159,7 +251,7 @@ async function loadStatus(){
   if(select.options.length===2) Object.entries(state.status.quality_issues||{}).forEach(([code,label])=>option(select,code,label));
 }
 async function loadStories(reset=false){if(reset)state.offset=0;const result=await api("/api/stories?"+filterQuery());state.rows=result.stories;state.total=result.total;renderList();if(state.selectedId&&!state.rows.some(row=>row.story_id===state.selectedId)){state.selectedId=null;state.detail=null;renderDetail()}if(!state.selectedId&&state.rows.length)await selectStory(state.rows[0].story_id)}
-async function selectStory(id){state.selectedId=id;state.detail=await api("/api/stories/"+encodeURIComponent(id));renderList();renderDetail()}
+async function selectStory(id){state.selectedId=id;const row=await api("/api/stories/"+encodeURIComponent(id));if(state.selectedId!==id)return;state.detail=row;renderList();renderDetail()}
 async function saveReview(){if(!state.selectedId)return;const storyId=state.selectedId,reviewer=$("reviewer").value.trim();localStorage.setItem("hometownReviewer",reviewer);try{await api("/api/review",{method:"POST",body:JSON.stringify({story_id:storyId,decision:state.decision,notes:$("notes").value,reviewer})});await Promise.all([loadStatus(),loadStories(false)]);if(state.selectedId===storyId){state.detail=await api("/api/stories/"+encodeURIComponent(storyId));renderDetail()}$("message").textContent="Review saved"}catch(error){$("message").textContent=error.message}}
 async function exportSelected(){try{const result=await api("/api/export",{method:"POST",body:"{}"});$("coverage").textContent=`Exported ${result.selected_stories} selected stories`}catch(error){$("coverage").textContent=error.message}}
 let searchTimer;["language","domain","keyword","decision","quality_issue","sort"].forEach(id=>$(id).onchange=()=>loadStories(true));$("search").oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>loadStories(true),180)};$("previous").onclick=()=>{state.offset=Math.max(0,state.offset-state.limit);loadStories()};$("next").onclick=()=>{state.offset+=state.limit;loadStories()};document.querySelectorAll("[data-decision]").forEach(button=>button.onclick=()=>{state.decision=button.dataset.decision;renderDecision()});$("saveReview").onclick=saveReview;$("export").onclick=exportSelected;
@@ -198,6 +290,11 @@ class _StoryWorkbenchHandler(BaseHTTPRequestHandler):
         self._json({"error": str(exc)}, status)
 
     def do_GET(self) -> None:
+        if self.index.read_only and self.headers.get("Host", "").partition(":")[0] not in {
+            "127.0.0.1", "localhost",
+        }:
+            self._error(ValueError("context comparison is local only"), HTTPStatus.FORBIDDEN)
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self._send(_HTML.encode(), "text/html; charset=utf-8")
@@ -248,6 +345,9 @@ class _StoryWorkbenchHandler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if self.index.read_only:
+            self._error(ValueError("context comparison is read-only"), HTTPStatus.FORBIDDEN)
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length > 64 * 1024:
@@ -281,11 +381,23 @@ class _StoryWorkbenchHandler(BaseHTTPRequestHandler):
 
 def serve_story_workbench(
     host: str = "127.0.0.1",
-    port: int = 8770,
+    port: int = STORY_WORKBENCH_PORT,
     open_browser: bool = False,
+    *,
+    context_report_path: Path | None = None,
+    export_path: Path | None = None,
+    short_export_path: Path | None = None,
+    reviews_path: Path | None = None,
 ) -> None:
     """Serve the local story explorer until interrupted."""
-    index = StoryReviewIndex()
+    if context_report_path is not None and host != "127.0.0.1":
+        raise ValueError("context comparison must bind to 127.0.0.1")
+    index = StoryReviewIndex(
+        export_path or DEFAULT_STORY_EXPORT,
+        reviews_path or DEFAULT_STORY_REVIEWS,
+        context_report_path=context_report_path,
+        short_export_path=short_export_path,
+    )
     server = ThreadingHTTPServer((host, port), _StoryWorkbenchHandler)
     server.story_index = index
     url = f"http://{host}:{server.server_port}/"

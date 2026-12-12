@@ -1014,8 +1014,10 @@ Open the local Story Explorer after export:
 .\scripts\stories.ps1 -Action serve -OpenBrowser
 ```
 
-The workbench searches all complete stories by text, language, domain, keyword,
-review state, and quality flag. Use **Quality > Needs review** with
+Story Explorer defaults to `127.0.0.1:8771`, separate from the Operations
+Dashboard (`8770`) and filter evaluation workbench (`8765`). Use `-Port` if
+needed. The workbench searches all complete stories by text, language, domain,
+keyword, review state, and quality flag. Use **Quality > Needs review** with
 **Review > Unreviewed**, or choose a specific issue. It displays the accepted
 filter paragraph, semantic reference, exact role-labeled source paragraphs,
 and explicit omission boundaries. Mark a
@@ -1071,6 +1073,40 @@ replace stories, change filters, or count as human evaluation.
 The `-Report` path must be a new file in an existing directory. Use
 `-PythonExecutable`, `-Export`, and `-Reviews` as above to preview saved exports
 from a separate code checkout.
+
+Open a saved private report in Story Explorer without fetching again:
+
+```powershell
+.\scripts\stories.ps1 -Action serve -ContextReport 'C:\Private\hometown-context-preview.json' -OpenBrowser
+```
+
+Recovered candidates appear first. Compare the saved and recovered source
+paragraphs, with the accepted passage highlighted and the exact capture date
+and archive type shown. The view keeps failed and unchecked attempts visible;
+if a report no longer matches the local story or its recovered text fails the
+integrity checks, that excerpt is not displayed. The sibling short export is
+included when present. From a separate code checkout, use `-PythonExecutable`,
+`-Export`, and optionally `-ShortExport` and `-Reviews` to read the same files
+used for the report. For example, run this from the updated code checkout and
+substitute paths on the current PC:
+
+```powershell
+$StoryInputs = @{
+    ContextReport = 'C:\Private\hometown-context-preview.json'
+    Export = 'C:\HometownXR\production\data\exports\stories_complete.jsonl.gz'
+    Reviews = 'C:\HometownXR\production\data\stories\reviews.jsonl'
+    PythonExecutable = 'C:\HometownXR\validated\.venv\Scripts\python.exe'
+}
+.\scripts\stories.ps1 -Action serve @StoryInputs -OpenBrowser
+```
+
+Only open reports you generated or obtained from a trusted local source. The
+comparison checks the saved report against the exports; it does not contact
+Common Crawl to independently authenticate the report.
+
+Comparison mode is localhost-only and read-only. It does not download files,
+restore story packs, save review decisions, or replace or export stories. Stop
+the server with Ctrl+C. Keep reports and research data off GitHub.
 
 Transient index or range errors get at most one retry within the existing
 request budget. To retry only specific unresolved stories, pass their IDs
