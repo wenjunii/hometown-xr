@@ -1,6 +1,10 @@
 param(
-    [ValidateSet("status", "plan", "campaign", "refill", "sample", "annotate", "report", "replay", "undo", "multilingual", "serve")]
+    [ValidateSet("status", "plan", "campaign", "check", "refill", "sample", "annotate", "report", "replay", "undo", "multilingual", "serve")]
     [string]$Action = "status",
+
+    [string]$Annotations,
+
+    [string]$PythonExecutable,
 
     [ValidateRange(1, 1000000)]
     [int]$Size = 400,
@@ -36,6 +40,12 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
+if ($Action -notin @("check", "serve") -and ($PythonExecutable -or $Annotations)) {
+    throw "Annotations and PythonExecutable are only supported for -Action check and serve."
+}
+if ($PythonExecutable) {
+    $Python = (Resolve-Path -LiteralPath $PythonExecutable).ProviderPath
+}
 if (-not (Test-Path -LiteralPath $Python)) {
     throw "Virtual environment is missing. Run .\scripts\setup.ps1 first."
 }
@@ -43,7 +53,10 @@ if ($null -ne $Limit -and $Limit -le 0) {
     throw "Limit must be positive."
 }
 
-$Arguments = @((Join-Path $Root "main.py"), "evaluation", $Action)
+$Arguments = @("-B", (Join-Path $Root "main.py"), "evaluation", $Action)
+if ($Annotations) {
+    $Arguments += @("--annotations", (Resolve-Path -LiteralPath $Annotations).ProviderPath)
+}
 if ($Action -eq "sample") {
     $Arguments += @("--size", $Size)
 }

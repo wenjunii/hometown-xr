@@ -118,6 +118,30 @@ def test_story_review_index_filters_saves_and_exports_selected_rows(tmp_path):
     ).read_text(encoding="utf-8")
 
 
+def test_reviewed_markdown_marks_every_gap_without_changing_source(tmp_path):
+    export = tmp_path / "stories_complete.jsonl.gz"
+    _write_export(export)
+    with gzip.open(export, "rt", encoding="utf-8") as handle:
+        row = json.loads(next(handle))
+    story = row["story"]
+    story["paragraphs"] = [
+        {"paragraph_index": index, "text": text, "role": role}
+        for index, text, role in [(2, "First", "referenced_event"), (37, "Next", "seed"), (39, "Last", "context_after")]
+    ]
+    story["text"] = "First\n\nNext\n\nLast"
+    with gzip.open(export, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+    reviews = tmp_path / "reviews.jsonl"
+    reviews.write_text(json.dumps({"story_id": row["story_id"], "decision": "selected"}))
+    target = tmp_path / "reviewed.jsonl.gz"
+    export_reviewed_stories(export, reviews, target)
+    with gzip.open(target, "rt", encoding="utf-8") as handle:
+        assert json.loads(next(handle))["story"] == story
+    markdown = (tmp_path / "reviewed.md").read_text(encoding="utf-8")
+    assert markdown.index("> First") < markdown.index("34 intervening source paragraphs omitted") < markdown.index("> Next")
+    assert markdown.index("> Next") < markdown.index("1 intervening source paragraph omitted") < markdown.index("> Last")
+
+
 def test_story_review_rejects_unknown_story_and_supports_unreview(tmp_path):
     export_path = tmp_path / "stories_complete.jsonl.gz"
     reviews_path = tmp_path / "reviews.jsonl"

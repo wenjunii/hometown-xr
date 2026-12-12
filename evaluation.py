@@ -1205,6 +1205,59 @@ def evaluation_campaign(
     return result
 
 
+def is_blind_holdout(row: dict) -> bool:
+    return row.get("sample_role") == "benchmark" and row.get("evaluation_split") == "holdout"
+
+
+def filter_check(annotation_path: str | Path = EVALUATION_DIR / "annotations.jsonl") -> dict:
+    """Read only. Compare the tuning winner on the same scored holdout as the baseline."""
+    path = Path(annotation_path)
+    rows = [_enrich_for_active_learning(row) for row in _read_jsonl(path)]
+    ids = {row.get("sample_id") for row in rows}
+    if len(ids) != len(rows) or not all(ids):
+        raise ValueError("evaluation samples require unique, nonempty IDs")
+    campaign = evaluation_campaign(path, include_samples=False)
+    labeled = [r for r in rows if r.get("label") in {"positive", "negative"}]
+    scored = [r for r in labeled if r.get("semantic_score") is not None and r.get("narrative_score") is not None]
+    tuning = [r for r in scored if r["evaluation_split"] == "tuning"]
+    holdout = [r for r in scored if is_blind_holdout(r)]
+    blockers = []
+    if not campaign["ready"]:
+        blockers.append("human campaign incomplete")
+    if len({row["label"] for row in tuning}) < 2:
+        blockers.append("scored tuning rows need both human classes")
+    if len(holdout) < EVALUATION_MIN_HOLDOUT_LABELS or len({r["label"] for r in holdout}) < 2:
+        blockers.append("scored blind holdout needs the minimum labels and both human classes")
+    result = {
+        "read_only": True, "thresholds_changed": False,
+        "target": campaign["target"], "completed": campaign["completed"],
+        "queued": campaign["queued"], "remaining": campaign["remaining"],
+        "holdout_labeled": sum(is_blind_holdout(row) for row in labeled),
+        "minimum_scored_holdout": EVALUATION_MIN_HOLDOUT_LABELS,
+        "scored_holdout": len(holdout), "blockers": blockers,
+        "metrics": None, "recommendation": None,
+    }
+    if blockers:
+        return result
+    best = _best_threshold(tuning)
+    current = _classification(holdout)
+    proposed = _classification(holdout, best["semantic_threshold"], best["narrative_threshold"])
+    result["metrics"] = {
+        "scope": "scored blind holdout only, not population recall",
+        "current": current, "tuning_candidate": proposed,
+        "false_positive_delta": proposed["fp"] - current["fp"],
+        "false_negative_delta": proposed["fn"] - current["fn"],
+    }
+    result["recommendation"] = {"action": "keep_current"}
+    if proposed["f1"] > current["f1"] and proposed["fp"] <= current["fp"]:
+        result["recommendation"] = {
+            "action": "review_candidate",
+            "semantic_threshold": best["semantic_threshold"],
+            "narrative_threshold": best["narrative_threshold"],
+        }
+    return result
+
+
 def annotate(
     annotation_path: str | Path = EVALUATION_DIR / "annotations.jsonl",
     language: str | None = None,
@@ -1233,7 +1286,9 @@ def annotate(
             continue
         if language and row.get("language") != language:
             continue
-        if predicted_accept is not None and bool(row.get("predicted_accept")) != predicted_accept:
+        if predicted_accept is not None and (
+            is_blind_holdout(row) or bool(row.get("predicted_accept")) != predicted_accept
+        ):
             continue
         if split not in {None, "all"} and row.get("evaluation_split", "tuning") != split:
             continue
@@ -1242,10 +1297,12 @@ def annotate(
     buckets: dict[tuple[bool, str], list[tuple[int, dict]]] = defaultdict(list)
     for item in eligible:
         row = item[1]
+        if is_blind_holdout(row):
+            continue
         buckets[(bool(row.get("predicted_accept")), str(row.get("language", "unknown")))].append(
             item
         )
-    ordered = []
+    ordered = sorted((item for item in eligible if is_blind_holdout(item[1])), key=lambda x: _rank(x[1]))
     while True:
         added = False
         for key in sorted(buckets, key=lambda value: (value[0], value[1])):
@@ -1261,17 +1318,19 @@ def annotate(
         if limit is not None and labeled_now >= limit:
             break
         print("\n" + "=" * 78)
-        print(f"Sample {index}/{len(rows)} | language={row.get('language', 'unknown')}")
-        print(
-            f"Model={'ACCEPT' if row.get('predicted_accept') else 'REJECT'} | "
-            f"semantic={row.get('semantic_score')} | narrative={row.get('narrative_score')} | "
-            f"uncertainty={row.get('uncertainty_score', 0)}"
-        )
+        blind = is_blind_holdout(row)
+        if blind:
+            print(f"Blind holdout | language={row.get('language', 'unknown')}")
+        else:
+            print(f"Sample {index}/{len(rows)} | language={row.get('language', 'unknown')}")
+            print(
+                f"Model={'ACCEPT' if row.get('predicted_accept') else 'REJECT'} | "
+                f"semantic={row.get('semantic_score')} | narrative={row.get('narrative_score')} | "
+                f"uncertainty={row.get('uncertainty_score', 0)}"
+            )
+            print(f"Selection: {row.get('selection_reason', 'coverage')}")
+            print(f"Content type: {row.get('predicted_content_category', 'unknown')}")
         print(f"URL: {row.get('url', '')}")
-        print(f"Selection: {row.get('selection_reason', 'coverage')}")
-        print(
-            f"Content type: {row.get('predicted_content_category', 'unknown')}"
-        )
         print("-" * 78)
         print(row.get("paragraph", ""))
         answer = input_func(
@@ -1345,11 +1404,11 @@ def annotate(
         if not quick:
             category = input_func(
                 "Content [p]ersonal [l]yrics p[o]etry [c]ommercial "
-                "[g]enealogy [a]dult [u]nknown [Enter=model]: "
+                "[g]enealogy [a]dult [u]nknown " + ("[Enter=unknown]: " if blind else "[Enter=model]: ")
             ).strip().lower()
         row["content_label"] = category_codes.get(
             category,
-            row.get("predicted_content_category", "unknown"),
+            "unknown" if blind else row.get("predicted_content_category", "unknown"),
         )
         session_changes.append((row, snapshot))
         labeled_now += 1
@@ -1510,7 +1569,7 @@ def label_annotation(
         row["content_label"] = (
             content_label
             or row.get("content_label")
-            or row.get("predicted_content_category")
+            or (None if is_blind_holdout(row) else row.get("predicted_content_category"))
             or "unknown"
         )
         row["annotator"] = (annotator or "local-workbench").strip()[:120]

@@ -89,6 +89,15 @@ It does not read the store, scan credentials, issue a receipt, or
 authorize transfer. Reconnect the original store and run `prepare` below for
 the full check.
 
+To check whether a previously prepared code ZIP still matches the committed
+checkout, run [review-kit compare](README.md#check-for-drift) on the sender.
+It also compares the historical GPU commit and local folder checkpoint.
+New folder checkpoints have a data-only digest. With older checkpoints a
+matching code digest allows the combined fingerprint to identify data changes;
+otherwise `data_matches_checkpoint: null` means unknown, not a pass.
+This is a diagnostic, not a transfer gate: use the verified snapshot and
+actual GPU evidence before changing workstations or runtimes.
+
 If a folder handoff is already configured, use the maintained script in the
 production checkout or pass `-Source` from a separate code checkout. This
 avoids changing the code fingerprint of the existing production snapshot:

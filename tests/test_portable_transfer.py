@@ -164,6 +164,25 @@ def test_prepare_verifies_existing_snapshot_without_writing(project, published, 
     assert not (store / ".transfer-lock").exists()
 
 
+def test_local_checkpoint_comparison_separates_code_and_data(project, published, monkeypatch):
+    config = project / transfer.CONFIG
+    saved = json.loads(config.read_text(encoding="utf-8"))
+    monkeypatch.setattr(transfer, "_store_path", lambda *a: pytest.fail("must not open store"))
+    initial = transfer.compare_local_checkpoint(project)
+    assert initial["data_matches_checkpoint"] and initial["code_matches_checkpoint"]
+    assert not initial["snapshot_verified"] and initial["full_prepare_required"]
+    (project / "main.py").write_text("# new code", encoding="utf-8")
+    changed = transfer.compare_local_checkpoint(project)
+    assert not changed["code_matches_checkpoint"] and changed["data_matches_checkpoint"]
+    (project / "data/output/extra.jsonl").write_text("{}\n")
+    assert not transfer.compare_local_checkpoint(project)["data_matches_checkpoint"]
+    del saved["data_digest"]
+    config.write_text(json.dumps(saved))
+    assert transfer.compare_local_checkpoint(project)["data_matches_checkpoint"] is None
+    (project / "main.py").write_text('print("example")\n', encoding="utf-8")
+    assert transfer.compare_local_checkpoint(project)["data_matches_checkpoint"] is False
+
+
 def test_prepare_missing_store_keeps_source_report_and_never_creates_store(project, published):
     store, _ = published
     config = (project / transfer.CONFIG).read_bytes()

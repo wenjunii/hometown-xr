@@ -301,16 +301,64 @@ def verify_review_kit(path: Path, commit: str, expected_sha256: str) -> dict:
     }
 
 
+def compare_review_kit(
+    root: Path, archive: Path, commit: str, expected_sha256: str, source: Path,
+    validation_commit: str,
+) -> dict:
+    """Compare pinned code with local Git HEAD; do not authorize deployment or a transfer."""
+    from portable_transfer import compare_local_checkpoint
+
+    kit = verify_review_kit(archive, commit, expected_sha256)
+    head = _commit_id(_git(root, "rev-parse", "--verify", "HEAD").decode().strip())
+    pinned = _commit(root, kit["commit"], len(head))
+    historical = _commit(root, validation_commit, len(head))
+    current = _inventory(root, head)
+
+    def changes(base: str) -> dict:
+        before = _inventory(root, base)
+        names = sorted(name for name in before.keys() | current.keys() if before.get(name) != current.get(name))
+        return {
+            "commit": base, "same_commit": base == head,
+            "changed_files": len(names),
+            "changed_manifests": [
+                name for name in names if name == "pyproject.toml" or name.endswith(".txt")
+            ],
+        }
+
+    result = {
+        "action": "compare", "applied": False, "review_only": True,
+        "local_committed_head": head, "kit": changes(pinned),
+        "validation_reference": changes(historical),
+        "archive_checksum_verified": True,
+        "gpu_evidence_verified": False, "deployment_approved": False,
+        "production": compare_local_checkpoint(source),
+    }
+    if _git(root, "rev-parse", "--verify", "HEAD").decode().strip() != head:
+        raise ValueError("local commit changed during comparison")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--action", choices=("build", "verify"), default="build")
+    parser.add_argument("--action", choices=("build", "verify", "compare"), default="build")
+    parser.add_argument("--source", type=Path, help="Idle production project to compare with its local checkpoint")
+    parser.add_argument("--validation-commit", help="Historical GPU evidence commit (not a deployment approval)")
     parser.add_argument("--commit", required=True, help="Full expected Git commit ID")
     parser.add_argument("--archive", required=True, type=Path, help="Review ZIP path")
     parser.add_argument("--require-ancestor", action="append", default=[])
     parser.add_argument("--expected-sha256", help="Trusted code ZIP checksum for verification")
     args = parser.parse_args()
     try:
-        if args.action == "verify":
+        if args.action != "compare" and (args.source or args.validation_commit):
+            parser.error("--source and --validation-commit require compare")
+        if args.action == "compare":
+            if not (args.source and args.validation_commit and args.expected_sha256) or args.require_ancestor:
+                parser.error("compare needs --source, --validation-commit, --expected-sha256 and no --require-ancestor")
+            report = compare_review_kit(
+                Path(__file__).resolve().parent, args.archive, args.commit, args.expected_sha256,
+                args.source, args.validation_commit,
+            )
+        elif args.action == "verify":
             if args.expected_sha256 is None or args.require_ancestor:
                 parser.error("verify requires --expected-sha256 and does not accept --require-ancestor")
             report = verify_review_kit(args.archive, args.commit, args.expected_sha256)

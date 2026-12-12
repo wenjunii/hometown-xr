@@ -578,6 +578,7 @@ def _evaluation_command(args) -> None:
         evaluation_plan,
         evaluation_report,
         evaluation_status,
+        filter_check,
         multilingual_recall_report,
         refill_evaluation_campaign,
         undo_annotation,
@@ -611,6 +612,9 @@ def _evaluation_command(args) -> None:
         print(json.dumps(evaluation_plan(), indent=2))
     elif args.evaluation_command == "campaign":
         print(json.dumps(evaluation_campaign(include_samples=False), indent=2))
+    elif args.evaluation_command == "check":
+        result = filter_check(args.annotations) if args.annotations else filter_check()
+        print(json.dumps(result, indent=2))
     elif args.evaluation_command == "refill":
         if args.yes is False:
             print(json.dumps(refill_evaluation_campaign(apply=False), indent=2))
@@ -629,6 +633,7 @@ def _evaluation_command(args) -> None:
             host=args.host,
             port=args.port,
             open_browser=args.open_browser,
+            annotation_path=args.annotations,
         )
 
 
@@ -1060,6 +1065,8 @@ def main() -> None:
     evaluation_subparsers.add_parser("status")
     evaluation_subparsers.add_parser("plan")
     evaluation_subparsers.add_parser("campaign")
+    check = evaluation_subparsers.add_parser("check", help="compare scored holdout errors without writing a report")
+    check.add_argument("--annotations", type=Path)
     refill_parser = evaluation_subparsers.add_parser(
         "refill",
         help="deterministically fill campaign queues without assigning labels",
@@ -1068,6 +1075,7 @@ def main() -> None:
     evaluation_subparsers.add_parser("replay")
     evaluation_subparsers.add_parser("multilingual")
     serve_parser = evaluation_subparsers.add_parser("serve")
+    serve_parser.add_argument("--annotations", type=Path, help="existing private JSONL file to label locally")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8765)
     serve_parser.add_argument("--open-browser", action="store_true")
@@ -1133,6 +1141,9 @@ def main() -> None:
         "--fallback-limit", type=int, default=0, help="recorded WET scans after unavailable captures (0-2)"
     )
     context_preview.add_argument("--report", type=Path, help="new private JSON report path")
+    context_preview.add_argument("--resume-report", type=Path, action="append", default=[])
+    context_preview.add_argument("--include-gaps", action="store_true", help="also check non-contiguous stories")
+    context_preview.add_argument("--alternate-captures", action="store_true", help="allow recorded same-URL duplicates")
     stories_subparsers.add_parser(
         "verify",
         help="build and verify the story-fragment integrity catalog",
@@ -1158,6 +1169,7 @@ def main() -> None:
     stories_serve_parser.add_argument("--port", type=int, default=STORY_WORKBENCH_PORT)
     stories_serve_parser.add_argument("--open-browser", action="store_true")
     stories_serve_parser.add_argument("--context-report", type=Path, help="inspect a saved preview report read-only")
+    stories_serve_parser.add_argument("--approval-dir", type=Path, help="private directory for separate recovery approvals")
     stories_serve_parser.add_argument("--export", type=Path, help="primary export for the context report")
     stories_serve_parser.add_argument("--short-export", type=Path, help="short export for the context report")
     stories_serve_parser.add_argument("--reviews", type=Path, help="existing human reviews for comparison")
@@ -1656,6 +1668,9 @@ def main() -> None:
                 fetch_limit=args.fetch_limit,
                 fetch_story_ids=tuple(args.fetch_story_id),
                 fallback_limit=args.fallback_limit,
+                resume_reports=tuple(args.resume_report),
+                include_gaps=args.include_gaps,
+                alternate_captures=args.alternate_captures,
             )
             if args.report:
                 with args.report.open("x", encoding="utf-8") as handle:
@@ -1681,6 +1696,7 @@ def main() -> None:
                 port=args.port,
                 open_browser=args.open_browser,
                 context_report_path=args.context_report,
+                approval_dir=args.approval_dir,
                 export_path=args.export,
                 short_export_path=args.short_export,
                 reviews_path=args.reviews,

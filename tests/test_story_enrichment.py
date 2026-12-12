@@ -99,7 +99,12 @@ def test_embedded_story_enrichment_is_resumable_and_exports_deduplicated_stories
         heartbeat_callback=lambda: heartbeats.append(True),
     )
     after = plan_story_enrichment(output_dir, stories_dir, limit=10)
+    export_dir.mkdir(exist_ok=True)
+    for name in ("stories_reviewed.md", "stories_recovered.md", "stories_notes.md"):
+        (export_dir / name).write_text("keep", encoding="utf-8")
     exported = export_stories(stories_dir, export_dir, output_dir=output_dir)
+    for name in ("stories_reviewed.md", "stories_recovered.md", "stories_notes.md"):
+        assert (export_dir / name).read_text(encoding="utf-8") == "keep"
 
     assert before["pending_sources"] == 2
     assert result["completed_sources"] == 2

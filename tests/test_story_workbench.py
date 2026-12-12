@@ -228,6 +228,115 @@ def test_context_comparison_rejects_duplicate_ids_and_nonlocal_binding(compariso
         serve_story_workbench(host="0.0.0.0", context_report_path=report)
 
 
+def test_explicit_context_approvals_preserve_inputs_and_recheck_content(comparison, tmp_path):
+    export, short, reviews, report, payload, source = comparison
+    directory = tmp_path / "approvals"
+    directory.mkdir()
+    paths = [export, short, report]
+    before = [p.read_bytes() for p in paths]
+
+    def reopen():
+        return StoryReviewIndex(export, reviews, context_report_path=report, approval_dir=directory)
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: other")
+    with pytest.raises(ValueError, match="outside Git"):
+        StoryReviewIndex(export, reviews, context_report_path=report, approval_dir=checkout)
+
+    with _local_workbench(reopen()) as base:
+        headers = {"Origin": base}
+        row = _json_request(base + "/api/stories/short-excerpt")
+        decision = {"story_id": row["story_id"], "evidence_sha256": row["evidence_sha256"], "approved": True}
+        endpoint = base + "/api/context-decision"
+        for bad in ({}, {"Origin": "https://other.test"}, {"Origin": base, "Host": "outside.test"}):
+            with pytest.raises(HTTPError) as denied:
+                _json_request(endpoint, decision, bad)
+            assert denied.value.code == 403
+        for bad in ({"approved": "yes"}, {"story_id": "pending"}, {"evidence_sha256": "old"}):
+            with pytest.raises(HTTPError):
+                _json_request(endpoint, {**decision, **bad}, headers)
+        assert not list(directory.iterdir())
+        assert _json_request(endpoint, decision, headers)["approved"]
+        assert reopen().status()["context_approvals"] == ["short-excerpt"]
+        with pytest.raises(HTTPError):
+            _json_request(base + "/api/export", {}, headers)
+        result = _json_request(base + "/api/context-export", {}, headers)
+        folder = directory / result["folder"]
+        recovered = json.loads((folder / "recovered.jsonl").read_text(encoding="utf-8"))
+        assert recovered["story"]["text"] == "\n\n".join(source)
+        assert recovered["match_numbers"] == [7]
+        assert recovered["recovered_capture"] == payload["previews"][1]["capture"]
+        assert "## Matches 7" in (folder / "recovered.md").read_text(encoding="utf-8")
+        _json_request(endpoint, {**decision, "approved": False}, headers)
+        with pytest.raises(HTTPError):
+            _json_request(base + "/api/context-export", {}, headers)
+        _json_request(endpoint, decision, headers)
+        assert [p.read_bytes() for p in paths] == before and not reviews.exists()
+        payload["previews"][1]["archive"]["raw_payload_sha256"] = "a" * 64
+        report.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(HTTPError):
+            _json_request(base + "/api/context-export", {}, headers)
+        assert reopen().status()["context_approvals"] == []
+
+
+def test_offline_resume_retries_only_recorded_alternate_dates(comparison, monkeypatch):
+    import story_context_preview as preview
+
+    export, short, reviews, report, payload, source = comparison
+    with gzip.open(short, "rt", encoding="utf-8") as handle:
+        row = json.loads(next(handle))
+    other = {**payload["previews"][1]["capture"], "warc_date": "2025-02-02T10:00:00Z"}
+    row["captures"] = [{**other, "url": "https://unrelated.test/"}, other]
+    _write_export(short, row)
+    _write_export(export, {**row, "story_id": "pending"})
+    calls = []
+
+    def fetch(session, capture):
+        calls.append(capture)
+        return {"paragraphs": source, "archive": {
+            **payload["previews"][1]["archive"], "timestamp": "20250202100000",
+        }}
+
+    monkeypatch.setattr(preview, "fetch_exact_document", fetch)
+    options = dict(export_path=export, reviews_path=reviews, resume_reports=(report,), fetch_limit=10)
+    result = preview.build_context_preview(**options)
+    assert calls == [] and result["resumed"] == 2
+    result = preview.build_context_preview(**options, alternate_captures=True)
+    assert calls == [other] and result["alternate_attempts"] == 1
+    assert result["status_counts"] == {"review_candidate": 2}
+    report.write_text(json.dumps(result), encoding="utf-8")
+    assert preview.build_context_preview(**options, alternate_captures=True)["fetch_attempts"] == 0
+    detail = StoryReviewIndex(export, reviews, context_report_path=report).detail("pending")
+    assert detail["context_preview"]["capture"] == other and detail["context_preview"]["alternate"]
+    row.pop("captures")
+    _write_export(export, {**row, "story_id": "pending"})
+    with pytest.raises(ValueError, match="stale_report"):
+        preview.build_context_preview(**options, alternate_captures=True)
+    assert calls == [other]
+
+
+def test_gap_preview_includes_small_gaps_only_on_request(comparison):
+    from story_context_preview import build_context_preview
+
+    export, short, reviews, _, _, source = comparison
+    with gzip.open(short, "rt", encoding="utf-8") as handle:
+        row = json.loads(next(handle))
+    row["story"] = {
+        "story_length_ready": True,
+        "paragraphs": [
+            {"role": "referenced_event", "text": "Earlier.", "paragraph_index": 1},
+            {"role": "seed", "text": row["seed"]["paragraph"], "paragraph_index": 3},
+            {"role": "context_after", "text": source[0], "paragraph_index": 4},
+            {"role": "context_after", "text": source[-1], "paragraph_index": 5},
+        ],
+    }
+    _write_export(export, row)
+    assert build_context_preview(export, reviews_path=reviews)["eligible"] == 0
+    result = build_context_preview(export, reviews_path=reviews, include_gaps=True)
+    assert result["with_gaps"] == result["unattempted"] == 1
+
+
 def test_serve_cli_passes_comparison_paths_without_accessing_story_packs(tmp_path, monkeypatch):
     import sys
 

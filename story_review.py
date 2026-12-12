@@ -13,9 +13,16 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from config import DATA_DIR, STORIES_DIR
+from context_approvals import ContextApprovals
 from deterministic_gzip import gzip_binary_writer
-from story_context_review import CAPTURE_FIELDS, context_for_story, load_context_report
+from story_context_review import (
+    CAPTURE_FIELDS,
+    context_for_story,
+    load_context_report,
+    recorded_captures,
+)
 from story_curation import QUALITY_REVIEW_ISSUES, curate_story_rows, inspect_story_quality
+from story_markdown import story_markdown
 
 STORY_REVIEW_SCHEMA_VERSION = 1
 STORY_REVIEW_DECISIONS = {"selected", "rejected", "unsure"}
@@ -112,6 +119,8 @@ def build_quality_review_report(
     issue: str = "",
     offset: int = 0,
     limit: int = 20,
+    include_gaps: bool = False,
+    include_captures: bool = False,
 ) -> dict:
     """Inspect existing exports and human decisions without writing anything."""
     _validate_quality_issue(issue)
@@ -149,14 +158,15 @@ def build_quality_review_report(
         stories += 1
         check = inspect_story_quality(row)
         issues = check["issues"]
-        if not issues:
+        recover_gap = include_gaps and check["largest_gap_paragraphs"] > 0
+        if not issues and not recover_gap:
             continue
         flagged += 1
         issue_counts.update(issues.keys())
         decision = reviews.get(story_id, {}).get("decision", "unreviewed")
         if decision in ("selected", "rejected"):
             continue
-        if issue not in ("", "flagged") and issue not in issues:
+        if not recover_gap and issue not in ("", "flagged") and issue not in issues:
             continue
         seed = row.get("seed") or {}
         queue.append(
@@ -168,6 +178,7 @@ def build_quality_review_report(
                 "semantic_score": seed.get("semantic_score"),
                 "accepted_match_paragraph": seed.get("paragraph", ""),
                 "capture": {name: row.get(name) for name in CAPTURE_FIELDS},
+                **({"captures": recorded_captures(row)} if include_captures else {}),
                 "decision": decision,
                 **check,
             }
@@ -175,7 +186,7 @@ def build_quality_review_report(
     priority = {code: index for index, code in enumerate(QUALITY_REVIEW_ISSUES)}
     queue.sort(
         key=lambda row: (
-            min(priority[code] for code in row["issues"]),
+            min((priority[code] for code in row["issues"]), default=len(priority)),
             -len(row["issues"]),
             -row["largest_gap_paragraphs"],
             row["match_numbers"] or [10**12],
@@ -310,18 +321,24 @@ class StoryReviewIndex:
         *,
         context_report_path: str | Path | None = None,
         short_export_path: str | Path | None = None,
+        approval_dir: str | Path | None = None,
     ):
         self.export_path = Path(export_path)
         self.reviews_path = Path(reviews_path)
         self.read_only = context_report_path is not None
+        short = (Path(short_export_path) if short_export_path is not None
+                 else self.export_path.with_name("stories_short.jsonl.gz"))
+        self.approvals = None
+        if approval_dir is not None:
+            if context_report_path is None:
+                raise ValueError("approvals require a context report")
+            self.approvals = ContextApprovals(
+                Path(approval_dir), [self.export_path, short, Path(context_report_path)]
+            )
         rows = load_story_export(self.export_path)
         previews = {}
         if context_report_path is not None:
             previews = load_context_report(context_report_path)
-            short = (
-                Path(short_export_path) if short_export_path is not None
-                else self.export_path.with_name("stories_short.jsonl.gz")
-            )
             if short.resolve() != self.export_path.resolve() and (
                 short_export_path is not None or short.exists()
             ):
@@ -348,6 +365,8 @@ class StoryReviewIndex:
             for story_id, preview in previews.items() if story_id in self.by_id
         }
         self.context_report_missing = len(previews) - len(self.context_previews)
+        if self.approvals:
+            self.approvals.bind(self.by_id, self.context_previews)
         self._search = {
             story_id: " ".join(
                 (
@@ -401,6 +420,8 @@ class StoryReviewIndex:
             "quality_issues": QUALITY_REVIEW_ISSUES,
             "read_only": self.read_only,
         }
+        if self.approvals:
+            status["context_approvals"] = list(self.approvals.approved())
         if self.read_only:
             status["context_report"] = {
                 "counts": dict(Counter(preview["status"] for preview in self.context_previews.values())),
@@ -522,6 +543,7 @@ class StoryReviewIndex:
             "deterministic_extraction": True,
             "generated_text": False,
             **({"context_preview": self.context_previews[story_id]} if self.read_only else {}),
+            **({"evidence_sha256": self.approvals.keys.get(story_id)} if self.approvals else {}),
         }
 
     def review(
@@ -607,15 +629,17 @@ def export_reviewed_stories(
                 ),
                 f"- **Review Notes:** {review.get('notes', '')}",
                 "",
-                str((row.get("story") or {}).get("text", "")).strip(),
+                story_markdown(row.get("story") or {}),
                 "",
             ]
         )
-    markdown_path.write_text(
+    temporary = markdown_path.with_suffix(f".md.{os.getpid()}.tmp")
+    temporary.write_text(
         "\n".join(lines).rstrip() + "\n",
         encoding="utf-8",
         newline="\n",
     )
+    os.replace(temporary, markdown_path)
     return {
         "schema_version": STORY_REVIEW_SCHEMA_VERSION,
         "selected_stories": len(selected),

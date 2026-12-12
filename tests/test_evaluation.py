@@ -1,10 +1,14 @@
 import gzip
 import json
+import threading
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import pytest
 
 import evaluation
-from annotation_workbench import _public_row
+from annotation_workbench import _public_queue, _public_row, _WorkbenchHandler
 from evaluation import (
     DecisionSampler,
     annotate,
@@ -530,6 +534,9 @@ def test_workbench_keeps_holdout_model_evidence_blind():
     row = _public_row(
         {
             "sample_id": "holdout",
+            "campaign_phase": "holdout-accepted",
+            "sampling_stratum": "accepted_output",
+            "rejection_reason": "none",
             "sample_role": "benchmark",
             "evaluation_split": "holdout",
             "predicted_accept": True,
@@ -542,6 +549,93 @@ def test_workbench_keeps_holdout_model_evidence_blind():
     assert "predicted_accept" not in row
     assert "semantic_score" not in row
     assert "predicted_content_category" not in row
+    assert set(row) == {"blind", "sample_id"}
+
+
+def test_holdout_filters_and_terminal_do_not_disclose_predictions(tmp_path, capsys):
+    rows = [
+        {"sample_id": str(i), "sample_role": "benchmark", "evaluation_split": "holdout",
+         "paragraph": "My home", "predicted_accept": bool(i), "predicted_content_category": "lyrics",
+         "selection_reason": "secret selection", "semantic_score": 0.9192}
+        for i in range(2)
+    ]
+    assert not _public_queue(rows, "rejected")
+    assert _public_queue(rows, "") == _public_queue(rows[::-1], "")
+    path = tmp_path / "test.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert annotate(path, predicted_accept=True, input_func=lambda _: "p")["labeled_now"] == 0
+    annotate(path, quick=True, limit=1, input_func=lambda _: "p")
+    displayed = capsys.readouterr().out
+    assert "Blind holdout" in displayed
+    assert not any(key in displayed for key in ("Model=", "0.9192", "lyrics", "secret selection"))
+    assert any(json.loads(line).get("content_label") == "unknown" for line in path.read_text().splitlines())
+
+
+def test_private_campaign_only_labels_the_chosen_sample_from_the_local_origin(tmp_path):
+    path = tmp_path / "annotations.jsonl"
+    row = {
+        "sample_id": "holdout", "sample_role": "benchmark", "evaluation_split": "holdout",
+        "paragraph": "The old street.", "predicted_accept": True, "language": "en",
+        "campaign_phase": "holdout-accepted", "sampling_stratum": "accepted_output",
+    }
+    original = json.dumps(row) + "\n"
+    path.write_text(original)
+    with ThreadingHTTPServer(("127.0.0.1", 0), _WorkbenchHandler) as server:
+        server.annotation_path = path
+        server.external_sample = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            with urlopen(base + "/api/campaign", timeout=5) as response:
+                data = json.load(response)
+            assert data["samples"][0]["blind"] and "accepted" not in json.dumps(data)
+            with urlopen(base + "/api/queue?prediction=accepted", timeout=5) as response:
+                assert json.load(response)["samples"] == []
+            request = Request(base + "/api/label", data=b'{"sample_id":"holdout","label":"negative"}',
+                              headers={"Content-Type": "application/json"})
+            with pytest.raises(HTTPError) as denied:
+                urlopen(request, timeout=5)
+            assert denied.value.code == 403 and path.read_text() == original
+            request.add_header("Origin", base)
+            with urlopen(request, timeout=5) as response:
+                assert json.load(response)["labeled_total"] == 1
+            assert json.loads(path.read_text())["label"] == "negative"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def test_filter_check_requires_scored_blind_examples_and_never_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(evaluation, "EVALUATION_MIN_BASELINE_LABELS", 4)
+    monkeypatch.setattr(evaluation, "EVALUATION_MIN_HOLDOUT_LABELS", 2)
+    path = tmp_path / "annotations.jsonl"
+    rows = [
+        {"sample_id": str(i), "sample_role": "benchmark",
+         "evaluation_split": "holdout" if i < 2 else "tuning",
+         "label": "positive" if i % 2 else "negative", "predicted_accept": i in {0, 3},
+         "semantic_score": 0.8 if i % 2 else 0.1, "narrative_score": 7}
+        for i in range(4)
+    ]
+
+    def check():
+        original = "".join(json.dumps(row) + "\n" for row in rows)
+        path.write_text(original)
+        result = evaluation.filter_check(path)
+        assert path.read_text() == original and not result["thresholds_changed"]
+        return result
+
+    result = check()
+    assert result["recommendation"]["action"] == "review_candidate"
+    assert result["metrics"]["false_positive_delta"] == -1
+    assert result["metrics"]["false_negative_delta"] == -1
+    rows[0]["semantic_score"] = None
+    assert check()["recommendation"] is None
+    rows[1]["label"] = None
+    assert check()["metrics"] is None
+    rows.append(rows[0])
+    with pytest.raises(ValueError, match="unique"):
+        check()
 
 
 def test_evaluation_plan_balances_human_work_without_labeling(tmp_path, monkeypatch):

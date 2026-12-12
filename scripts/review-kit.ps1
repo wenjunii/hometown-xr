@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Build or verify a review-only code ZIP without transferring research data.
+Build, verify or compare a review-only code ZIP without transferring research data.
 .EXAMPLE
 .\scripts\review-kit.ps1 -Commit $Commit -Archive C:\Private\hometown-review-only.zip
 .EXAMPLE
@@ -8,6 +8,11 @@ Build or verify a review-only code ZIP without transferring research data.
 
 Verify a transferred code ZIP from a trusted copy of this script. The
 verification mode does not need Git and does not extract any files.
+.EXAMPLE
+.\scripts\review-kit.ps1 -Action compare -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -Source $Production -ValidationCommit $GpuPin
+
+Compare local committed code, dependency manifests and the idle source's last
+checkpoint. This needs the Git checkout but not the USB or GPU environment.
 #>
 param(
     [Parameter(Mandatory)]
@@ -15,19 +20,29 @@ param(
     [Parameter(Mandatory)]
     [string]$Archive,
     [string[]]$RequireAncestor = @(),
-    [ValidateSet("build", "verify")]
+    [ValidateSet("build", "verify", "compare")]
     [string]$Action = "build",
-    [string]$ExpectedSha256
+    [string]$ExpectedSha256,
+    [string]$Source,
+    [string]$ValidationCommit
 )
 
 $ErrorActionPreference = "Stop"
-if ($Action -eq "verify") {
+if ($Action -eq "compare") {
+    if (-not $Source -or -not $ValidationCommit -or -not $ExpectedSha256 -or $RequireAncestor.Count) {
+        throw "Compare requires Source, ValidationCommit and ExpectedSha256, without RequireAncestor."
+    }
+}
+elseif ($Source -or $ValidationCommit) {
+    throw "Source and ValidationCommit are valid only for compare."
+}
+elseif ($Action -eq "verify") {
     if (-not $ExpectedSha256 -or $RequireAncestor.Count) {
         throw "Verify requires ExpectedSha256 and does not accept RequireAncestor."
     }
 }
 elseif ($PSBoundParameters.ContainsKey("ExpectedSha256")) {
-    throw "ExpectedSha256 is valid only for verify."
+    throw "ExpectedSha256 is valid only for verify and compare."
 }
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
@@ -49,6 +64,9 @@ $Arguments = @(
     "--commit", $Commit, "--archive", $Archive
 )
 if ($ExpectedSha256) { $Arguments += @("--expected-sha256", $ExpectedSha256) }
+if ($Action -eq "compare") {
+    $Arguments += @("--source", $Source, "--validation-commit", $ValidationCommit)
+}
 foreach ($Ancestor in $RequireAncestor) {
     $Arguments += @("--require-ancestor", $Ancestor)
 }

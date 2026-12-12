@@ -269,6 +269,7 @@ def _config(root: Path, store: Path, control: dict, files: dict) -> None:
             "snapshot_id": control["snapshot_id"],
             "fingerprint": _digest(files),
             "code_digest": _digest({k: v for k, v in files.items() if not k.startswith("data/")}),
+            "data_digest": _digest({k: v for k, v in files.items() if k.startswith("data/")}),
             "required_precision": control.get("required_precision"),
         },
     )
@@ -828,8 +829,7 @@ def _require_checkpointed_source(root: Path, database: Path) -> None:
             raise ValueError(f"source database has a pending {label}; close writers and recover normally first")
 
 
-def check_source_handoff(root: Path) -> dict:
-    """Check an idle source locally, without opening a store or certifying a transfer."""
+def _checked_inventory(root: Path) -> dict:
     root = root.resolve()
     database = root / "data/progress.db"
     _require_checkpointed_source(root, database)
@@ -845,6 +845,38 @@ def check_source_handoff(root: Path) -> dict:
     if inventory(root) != files:
         raise ValueError("source changed during the local check; stop all writers and retry")
     _require_checkpointed_source(root, database)
+    return files
+
+
+def compare_local_checkpoint(root: Path) -> dict:
+    """Compare with the last local folder handoff, without opening the store."""
+    root = root.resolve()
+    path = root / CONFIG
+    previous = _json(path) if path.exists() else {}
+    files = _checked_inventory(root)
+    if previous != (_json(path) if path.exists() else {}):
+        raise ValueError("local checkpoint changed while comparing")
+    code = _digest({k: v for k, v in files.items() if not k.startswith("data/")})
+    data = _digest({k: v for k, v in files.items() if k.startswith("data/")})
+    configured = previous.get("schema_version") == 1 and previous.get("mode") == "folder"
+    same_code = code == previous.get("code_digest") if configured else None
+    same_data = None
+    if configured and previous.get("data_digest"):
+        same_data = data == previous["data_digest"]
+    elif same_code and previous.get("fingerprint"):
+        # Older checkpoints only recorded a combined digest and a code digest.
+        same_data = _digest(files) == previous["fingerprint"]
+    return {
+        "local_snapshot_id": previous.get("snapshot_id") if configured else None,
+        "data_sha256": data, "code_matches_checkpoint": same_code,
+        "data_matches_checkpoint": same_data, "database_quick_check": "ok",
+        "snapshot_verified": False, "full_prepare_required": True,
+    }
+
+
+def check_source_handoff(root: Path) -> dict:
+    """Check an idle source locally, without opening a store or certifying a transfer."""
+    files = _checked_inventory(root)
     return {
         "action": "source-check",
         "applied": False,
