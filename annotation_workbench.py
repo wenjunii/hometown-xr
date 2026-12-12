@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -158,6 +159,7 @@ def _public_queue(rows: list[dict], prediction: str) -> list[dict]:
 
 class _WorkbenchHandler(BaseHTTPRequestHandler):
     server_version = "HometownXRWorkbench/1"
+    _MAX_POST_BYTES = 64 * 1024
 
     def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
         self.send_response(status)
@@ -262,6 +264,28 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
             return
         self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
+    def _forbid_private_post(self) -> None:
+        self.close_connection = True
+        self._error(ValueError("private workbench is local only"), HTTPStatus.FORBIDDEN)
+        # Closing with unread POST data can reset the socket on Windows before
+        # the client receives the 403. Discard a bounded body without parsing it.
+        try:
+            remaining = int(self.headers.get("Content-Length", "0"))
+            if not 0 < remaining <= self._MAX_POST_BYTES:
+                return
+            deadline = time.monotonic() + 0.25
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                chunk = self.rfile.read1(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (ValueError, OSError):
+            return  # Malformed length or client disconnect; the denial was already sent.
+
     def do_POST(self) -> None:
         if self.server.external_sample:
             host = f"127.0.0.1:{self.server.server_port}"
@@ -269,11 +293,11 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
                 self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}"
                 or self.headers.get_content_type() != "application/json"
             ):
-                self._error(ValueError("private workbench is local only"), HTTPStatus.FORBIDDEN)
+                self._forbid_private_post()
                 return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= length <= 64 * 1024:
+            if not 0 <= length <= self._MAX_POST_BYTES:
                 raise ValueError("request is too large")
             payload = json.loads(self.rfile.read(length) or b"{}")
             if self.path == "/api/label":

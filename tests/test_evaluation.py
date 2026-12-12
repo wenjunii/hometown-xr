@@ -596,7 +596,10 @@ def test_private_campaign_only_labels_the_chosen_sample_from_the_local_origin(tm
                               headers={"Content-Type": "application/json"})
             with pytest.raises(HTTPError) as denied:
                 urlopen(request, timeout=5)
-            assert denied.value.code == 403 and path.read_text() == original
+            with denied.value as response:
+                assert response.code == 403
+                assert json.load(response) == {"error": "private workbench is local only"}
+            assert path.read_text() == original
             request.add_header("Origin", base)
             with urlopen(request, timeout=5) as response:
                 assert json.load(response)["labeled_total"] == 1
