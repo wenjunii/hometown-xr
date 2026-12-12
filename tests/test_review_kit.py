@@ -1,8 +1,11 @@
 import hashlib
+import json
 import shutil
 import stat
 import subprocess
+import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -180,6 +183,52 @@ def _fixture_zip(tmp_path, members):
         for name, content in members:
             archive.writestr(PREFIX + name if isinstance(name, str) else name, content)
     return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("launcher", ["python", "powershell"])
+def test_detached_verifier_uses_trusted_python(tmp_path, monkeypatch, launcher):
+    path, sha = _fixture_zip(tmp_path, [("README.md", b"Review only\n")])
+    trusted = tmp_path / "trusted verifier"
+    trusted.mkdir()
+    root = Path(review_kit.__file__).parent
+    for name in ("review_kit.py", "credential_guard.py"):
+        shutil.copyfile(root / name, trusted / name)
+    monkeypatch.setenv("PYTHONHOME", str(tmp_path / "invalid home"))
+    if launcher == "powershell":
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            pytest.skip("PowerShell is not installed")
+        script = trusted / "scripts/review-kit.ps1"
+        script.parent.mkdir()
+        shutil.copyfile(root / "scripts/review-kit.ps1", script)
+        # Explicit selection must bypass even an existing, broken local environment.
+        stale = trusted / ".venv/Scripts/python.exe"
+        stale.parent.mkdir(parents=True)
+        stale.touch()
+        command = [
+            pwsh, "-NoProfile", "-NonInteractive", "-File", str(script),
+            "-PythonExecutable", sys.executable, "-Action", "verify",
+            "-Commit", PIN, "-Archive", path.name, "-ExpectedSha256",
+        ]
+    else:
+        command = [
+            sys.executable, "-B", "-s", "-E", str(trusted / "review_kit.py"),
+            "--action", "verify", "--commit", PIN, "--archive", path.name, "--expected-sha256",
+        ]
+
+    before = set(tmp_path.rglob("*"))
+    for checksum in (sha, "0" * 64):
+        result = subprocess.run(
+            [*command, checksum], cwd=tmp_path, capture_output=True, text=True,
+            timeout=90 if sys.platform == "win32" else 30,
+        )
+        if checksum == sha:
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["verified"]
+        else:
+            assert result.returncode != 0
+            assert "checksum" in result.stderr
+    assert set(tmp_path.rglob("*")) == before
 
 
 def test_verify_legacy_directory_entries_and_pins(tmp_path):

@@ -512,6 +512,8 @@ def test_shipped_receiver_can_inspect_its_parent_store(published, tmp_path):
         ("export", ["-Path", "unused"], "Path is valid only with verify"),
         ("check", ["-Store", "unused"], "Store is valid only with prepare, export, import, or status"),
         ("status", ["-Store", " "], "Store must not be blank"),
+        ("status", ["-PythonExecutable", " "], "PythonExecutable must point to an existing"),
+        ("status", ["-PythonExecutable", "."], "PythonExecutable must point to an existing"),
         ("export", ["-Source", "unused"], "Source is valid only with prepare"),
         ("prepare", ["-Apply"], "Apply is valid only with export or import"),
         ("prepare", ["-ExpectedSha256", "f" * 64], "ExpectedSha256 is valid only with import"),
@@ -577,7 +579,7 @@ def test_powershell_prepare_and_import_use_private_receipt(project, published, t
     store, _ = published
     receipt = tmp_path / "private receipt.json"
     script = Path(transfer.__file__).parent / "scripts/transfer.ps1"
-    command = [powershell, "-NoProfile", "-File", str(script)]
+    command = [powershell, "-NoProfile", "-File", str(script), "-PythonExecutable", sys.executable]
 
     prepare = subprocess.run(
         [*command, "-Action", "prepare", "-Source", str(project), "-Store", str(store),

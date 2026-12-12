@@ -83,6 +83,12 @@ own. Stop all writers and use the maintained script in a separate checkout:
 .\scripts\transfer.ps1 -Action source-check -Source 'C:\Projects\hometown-3080'
 ```
 
+To bypass automatic Python selection, append `-PythonExecutable 'C:\Python311\python.exe'`
+with the local path to a trusted Python 3.10+ executable. The current
+`transfer.ps1` and `review-kit.ps1` accept it for every action. They resolve
+the path before running and stop if it is missing. Older snapshot receivers
+may not support this option; keep the original receiver with its snapshot.
+
 This checks the portable inventory and SQLite in read-only mode. It stops on an
 active lease, a pending SQLite journal, or changes during the inventory check.
 It does not read the store, scan credentials, issue a receipt, or

@@ -154,23 +154,37 @@ ZIPs are never overwritten.
 ### Verify A Review ZIP Offline
 
 Keep the full commit and SHA-256 from the sender's trusted preparation
-record separately from the ZIP. On the receiving PC, use an already trusted
-copy of the script:
+record separately from the ZIP. On the receiving PC, start in a trusted
+checkout or a separate trusted folder containing `review_kit.py`,
+`credential_guard.py` and `scripts\review-kit.ps1`. Do not run a verifier
+from the ZIP you are checking.
 
 ```powershell
 $Commit = '<full commit from the trusted record>'
 $TrustedHash = '<64 hexadecimal SHA-256 digits from the trusted record>'
 $Zip = 'C:\Private\hometown-review-only.zip'
 .\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
+if ($LASTEXITCODE -ne 0) { throw 'Review ZIP verification failed.' }
+```
+
+If automatic Python selection stalls or finds the wrong installation, add
+`-PythonExecutable 'C:\Python311\python.exe'` to the command, using the
+actual path to a trusted Python 3.10+ on that PC. The option also works
+for `build` and `compare`. For older wrappers or to bypass the launcher
+entirely, run the same check directly with the two trusted Python files:
+
+```powershell
+$Python = 'C:\Python311\python.exe'  # Replace with the local interpreter path.
+& $Python -B -s -E .\review_kit.py --action verify --commit $Commit --archive $Zip --expected-sha256 $TrustedHash
+if ($LASTEXITCODE -ne 0) { throw 'Review ZIP verification failed.' }
 ```
 
 Verification uses Python without Git or network access. It compares the
 checksum and recorded commit, checks the code-only paths and member CRCs,
-and writes no files. Do not take the expected values from an untrusted
-archive. Without a trusted copy of the verifier, first compare the trusted
-SHA-256 with `(Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash`.
+and writes no files. Require exit code zero and `"verified": true` before
+opening the ZIP. A matching `Get-FileHash` alone does not check its contents.
 
-Only then open the ZIP in a new review directory. Its checks do not prove
+Open the verified ZIP in a new review directory. Its checks do not prove
 Git ancestry, validate a data snapshot, or approve a runtime. The archive is
 **review-only** and must not replace an existing project or environment.
 

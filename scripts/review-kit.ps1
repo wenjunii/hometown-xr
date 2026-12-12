@@ -4,10 +4,11 @@ Build, verify or compare a review-only code ZIP without transferring research da
 .EXAMPLE
 .\scripts\review-kit.ps1 -Commit $Commit -Archive C:\Private\hometown-review-only.zip
 .EXAMPLE
-.\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
+.\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -PythonExecutable $Python
 
 Verify a transferred code ZIP from a trusted copy of this script. The
 verification mode does not need Git and does not extract any files.
+All actions accept an explicit Python 3.10+ path to bypass automatic discovery.
 .EXAMPLE
 .\scripts\review-kit.ps1 -Action compare -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -Source $Production -ValidationCommit $GpuPin
 
@@ -24,7 +25,8 @@ param(
     [string]$Action = "build",
     [string]$ExpectedSha256,
     [string]$Source,
-    [string]$ValidationCommit
+    [string]$ValidationCommit,
+    [string]$PythonExecutable
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,20 +49,24 @@ elseif ($PSBoundParameters.ContainsKey("ExpectedSha256")) {
 $Root = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Root ".venv\Scripts\python.exe"
 $Prefix = @()
-if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $Python = "py"
-        $Prefix = @("-3")
+if ($PSBoundParameters.ContainsKey("PythonExecutable")) {
+    if ([string]::IsNullOrWhiteSpace($PythonExecutable) -or
+        -not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
+        throw "PythonExecutable must point to an existing Python executable."
     }
-    elseif (Get-Command python -ErrorAction SilentlyContinue) {
-        $Python = "python"
+    $Python = (Resolve-Path -LiteralPath $PythonExecutable).ProviderPath
+}
+elseif (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+    $Launcher = Get-Command -Name py,python -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $Launcher) {
+        throw "Pass -PythonExecutable for Python 3.10+. Building and comparing also require Git."
     }
-    else {
-        throw "Python 3.10+ is required. Git is needed only to build a code ZIP."
-    }
+    $Python = $Launcher.Source
+    if ($Launcher.Name -in @("py", "py.exe")) { $Prefix = @("-3") }
 }
 $Arguments = @(
-    "-B", (Join-Path $Root "review_kit.py"), "--action", $Action.ToLowerInvariant(),
+    "-B", "-s", "-E", (Join-Path $Root "review_kit.py"), "--action", $Action.ToLowerInvariant(),
     "--commit", $Commit, "--archive", $Archive
 )
 if ($ExpectedSha256) { $Arguments += @("--expected-sha256", $ExpectedSha256) }
