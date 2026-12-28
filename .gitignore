@@ -13,6 +13,7 @@ build/
 *.egg
 
 # Machine-local settings and logs
+.codex/
 .env
 .env.*
 !.env.example

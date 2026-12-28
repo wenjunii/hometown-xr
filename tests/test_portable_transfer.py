@@ -431,6 +431,7 @@ def test_roundtrip_preserves_source_and_labels_but_excludes_machine_state(projec
     (project / "data/evaluation/annotations.jsonl").write_bytes(labels)
     for name in (
         ".env",
+        ".codex/config.toml",
         "data/hardware-profile.local.json",
         "data/models/model.bin",
         ".venv/file.txt",
@@ -449,6 +450,7 @@ def test_roundtrip_preserves_source_and_labels_but_excludes_machine_state(projec
     assert (target / "main.py").read_bytes() == (project / "main.py").read_bytes()
     assert (target / "data/evaluation/annotations.jsonl").read_bytes() == labels
     assert not (target / ".env").exists()
+    assert not (target / ".codex").exists()
     assert not (target / "data/models/model.bin").exists()
     assert not (target / "data/hardware-profile.local.json").exists()
     assert transfer.verify_snapshot(result["path"])["valid"]

@@ -219,13 +219,17 @@ Only supported source/research file formats are selected; inspect the export
 plan and manifest for coverage. Limits are 100,000 files and 64 GiB of stored
 payload. This is not an arbitrary whole-disk backup.
 
-Excluded: `.git`, virtual environments, credentials and credential-like paths,
+Excluded: `.git`, `.codex/`, virtual environments, credentials and credential-like paths,
 machine-local overrides/ownership tokens, models, inference caches, runtime
 metrics, Parquet-derived datasets, `data/evidence-local`, logs, temporary files,
 staging directories, and SQLite sidecars. Excluded research evidence should be
 promoted into portable checkpoint/outbox files before handoff. Keep secrets
 outside the project. Scanning is defense in depth, not a guarantee that every
 possible secret format can be identified.
+
+For coding on another PC, set [optional Codex defaults](README.md#optional-codex-defaults)
+in its trusted code checkout. Do not copy a personal Codex folder, login or API
+key with the project. Receiving a research snapshot does not require this step.
 
 The rebuildable Common Crawl index cache at `data/full_sources/_index_cache/`
 also stays local. This does not exclude recovered source records, the local

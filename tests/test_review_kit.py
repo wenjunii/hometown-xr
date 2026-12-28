@@ -46,6 +46,7 @@ def history(tmp_path):
         "tests/fixtures/unreviewed.json": b"{}\n",
         "docs/notes.json": b'{"example": "private report"}\n',
         "data/output/result.json": b'{"example": "private research"}\n',
+        ".codex/config.toml": b'model = "local-only"\n',
         ".env": b"fixture only\n",
     }.items():
         path = root / name

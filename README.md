@@ -296,6 +296,38 @@ and raw language predictions by normalized text hash. Model revision, precision,
 and concept-anchor version are part of each cache namespace, so stale results
 cannot cross a model change. `data/cache/` remains local to each workstation.
 
+### Optional Codex Defaults
+
+For coding work on Hometown XR, the preferred model is **GPT-6.3 Astra**
+with **Extra High** reasoning (`xhigh`). This setting is for Codex only.
+It does not change the extractor models, call an API, send stories to Codex,
+or affect GPU profiles. Running the extractor does not require Codex.
+
+From a trusted checkout on each PC, use Python 3.11+ to check the local
+preference. Run the second command only if the status is `missing` and
+you want to create it. No packages or GPU setup are required.
+
+```powershell
+python -I -B .\scripts\codex_project.py
+python -I -B .\scripts\codex_project.py --apply
+```
+
+The equivalent PowerShell commands are `.\scripts\codex-project.ps1` and
+`.\scripts\codex-project.ps1 -Apply`. Add `-PythonExecutable` with the path
+to a trusted interpreter to bypass automatic selection.
+
+The tool checks only `.codex/config.toml` in the checkout containing the
+script. `matched` and `created` return 0. `missing` or `different` returns 1.
+For `different`, review the existing file and set the two top-level keys
+`model = "gpt-6.3-astra"` and `model_reasoning_effort = "xhigh"` manually.
+Invalid or unsafe files return 2. Existing settings are never overwritten.
+If PowerShell returns no report, run the direct Python check above.
+
+Start a new Codex chat in the trusted checkout and confirm the selection.
+The file check does not verify account access or override an explicit chat
+selection. [Codex project settings](https://developers.openai.com/codex/config-basic/)
+stay local: Git, review ZIPs and workstation snapshots exclude `.codex/`.
+
 ## Workstation Safety
 
 The rest of this section describes the original Git mode, not USB mode.
@@ -598,6 +630,7 @@ resolve the project root regardless of the caller's current directory:
 
 | Script | Purpose |
 | --- | --- |
+| `.\scripts\codex-project.ps1` | Check optional coding preferences; `-Apply` creates a missing checkout config |
 | `.\scripts\setup.ps1 -Profile 3080` | Create/update the runtime and run diagnostics |
 | `.\scripts\setup.ps1 -Profile 3080 -Tune -Dev` | Also tune this PC and install development tools |
 | `.\scripts\run.ps1 -Profile 3080 run --all` | Start or resume using the selected hardware profile |

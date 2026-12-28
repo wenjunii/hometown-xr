@@ -4,7 +4,8 @@ Scan Git candidates for credential-like paths and secret content.
 .DESCRIPTION
 Uses the existing virtual environment or installed Python 3.10+. The scan is
 read-only, does not install packages or stage files, and does not print secret
-values. Stop a code-only publication if this script reports a finding.
+values. A staged or tracked .codex/ file is blocked even if Git was forced
+to add it. Stop a code-only publication if this script reports a finding.
 .EXAMPLE
 .\scripts\security-check.ps1 -Scope staged
 
