@@ -1,5 +1,18 @@
 # Security Runtime Candidate
 
+## December 28, 2026 Dependency Recheck
+
+The candidate now uses Transformers 5.25.1 and removes Pillow from the
+text-only installation. The two Windows locks have 58 pins each. A clean,
+isolated 3080 FP16 check on the cached MiniLM revision matched the 400
+tracked baseline scores and decisions (maximum recorded drift 0.0, concept
+and threshold agreement 100%). The four manifest audits ran with no
+exceptions. This local check is not migration evidence for another PC.
+The November USB kit and measurements below are historical. Do not apply
+that kit as the patched release or reuse its evidence for a different commit.
+
+## Original Candidate
+
 Status: **draft candidate, not approved for rollout**. Validation date: 2026-10-28.
 
 The 2026-10-30 [consolidation recheck](security-consolidation.md) adds the

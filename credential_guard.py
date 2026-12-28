@@ -123,6 +123,8 @@ def is_sensitive_path(path: str) -> bool:
         normalized = normalized[2:]
     parts = normalized.split("/")
     leaf = parts[-1]
+    if ".codex" in parts[:-1]:
+        return True
     if leaf == ".env.example":
         return False
     if any(part == ".env" or part.startswith(".env.") for part in parts):

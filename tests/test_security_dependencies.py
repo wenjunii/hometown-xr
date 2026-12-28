@@ -1,7 +1,6 @@
 import importlib.metadata
 import ssl
 import tomllib
-from io import BytesIO
 from pathlib import Path
 
 import certifi
@@ -9,7 +8,6 @@ import fsspec
 import pytest
 import urllib3
 from filelock import FileLock, Timeout
-from PIL import Image
 
 from dependency_profiles import read_project_requirements, read_requirements
 
@@ -17,7 +15,6 @@ PATCHED = {
     "certifi": "2026.10.23",
     "filelock": "4.3.0",
     "fsspec": "2026.6.0",
-    "pillow": "13.0.0",
     "setuptools": "84.2.1",
     "urllib3": "2.8.0",
 }
@@ -56,14 +53,10 @@ def test_fsspec_local_round_trip(tmp_path):
         assert handle.read() == "original source paragraph"
 
 
-def test_pillow_lossless_round_trip():
-    stream = BytesIO()
-    Image.new("RGB", (3, 2), (12, 80, 140)).save(stream, format="PNG")
-    stream.seek(0)
-    with Image.open(stream) as restored:
-        restored.load()
-        assert restored.size == (3, 2)
-        assert restored.getpixel((1, 1)) == (12, 80, 140)
+def test_text_only_install_paths_do_not_request_pillow():
+    assert "pillow" not in read_project_requirements("pyproject.toml")
+    for path in Path(".").glob("requirements*.txt"):
+        assert "pillow" not in read_requirements(path)[0], path
 
 
 def test_patched_certificate_bundle_and_urllib3_context():

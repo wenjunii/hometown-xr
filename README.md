@@ -17,6 +17,13 @@ scripts and documentation only. Keep private reports and decisions outside Git.
 
 ## Prepared GPU Validation
 
+**Historical kit only.** The December 28 dependency change removes Pillow
+and upgrades Transformers. The November kit and `validate-gpu.ps1` still
+point to the older runtime. The updated launcher permits preview but blocks
+`-Apply` for this pin. Do not run old copies to install it. Preserve the
+evidence and prepare a new pinned validation checkout for each GPU before
+considering rollout.
+
 The 2026-11-10 validation kit pins runtime commit
 [`430a82aa`](https://github.com/wenjunii/hometown-xr/commit/430a82aa88a402df71b337b43ec5f68ac78921ef),
 including boto3/botocore 1.43.126 and Ruff 0.17.4. The actual 3080 recheck
@@ -26,7 +33,7 @@ restarts. Those November 10 measurements are the 3080 reference.
 
 Actual RTX 5090 validation completed on November 11 at the same runtime pin,
 with Python 3.11.9, driver 617.42, and all 56 installed pins matching. All four
-live manifest audits pass without exceptions. The 400-sample FP16 comparison
+live manifest audits passed without exceptions at that time. The 400-sample FP16 comparison
 against the 3080 passes the unchanged limits: all threshold decisions agree,
 399/400 concept labels agree, and maximum score drift is 0.00097656 (limit
 0.005). The same five sources and seven configured workers process 244,996
@@ -41,33 +48,14 @@ data into a new folder; do not run the restored legacy 5090 setup or export a
 validation checkout into the production store. The older `53140a01` kit and
 evidence are retained as history, not relabeled as the new run.
 
-The maintained launcher fixes the original USB launcher's PowerShell GPU-query
-exit-status bug. It waits for the native query and saves its exit code before
-selecting a GPU name; failed, missing, empty, or mismatched results still stop
-the run. Keep the original USB kit unchanged. From this code checkout, use the
-maintained copy on the remaining actual 4090, adjusting the store path:
-
-```powershell
-$Store = 'E:\HometownXR-store'
-.\scripts\validate-gpu.ps1 -Store $Store -Profile 4090
-.\scripts\validate-gpu.ps1 -Store $Store -Profile 4090 -Apply
-```
-
-Use `-Profile 5090` only on the actual 5090; repeat validation requires a new
-`-Destination` rather than replacing its completed checkout. Preview is the
-default; apply uses a new local
-checkout at the exact pin, FP16, and seven benchmark workers. It refuses the
-wrong GPU or an existing destination. Successful sanitized JSON evidence is
-copied with a hash check under the drive's `validation\returns\` directory.
-The reference is `validation\3080-430a82aa-20261110\`. A later documentation-only
-branch commit does not change this runtime pin. See the dated
+Keep the original USB kit unchanged. Its reference is
+`validation\3080-430a82aa-20261110\`. See the dated
 [validation notes](docs/security-runtime-validation.md) and
 [local handoff guide](LOCAL_HANDOFF.md). Genuine human/holdout and historical
-review, actual 4090 evidence, reviewed consolidation of the fresh three-GPU
-bundles, and owner approval remain required before merging or deploying the
+review, fresh 3080/4090/5090 evidence, review of the combined results,
+and owner approval remain required before merging or deploying the
 draft candidate. There are still 0/100 human judgments, 0/20 labeled holdout
-examples, and 176,012 unknown historical source signatures. The 5090 result
-clears that PC's validation step, not the combined migration gate. Code-only
+examples, and 176,012 unknown historical source signatures. Code-only
 GitHub updates contain scripts, tests, and these summary measurements; raw
 captures, evidence bundles, environments, and research data stay private.
 
@@ -296,6 +284,38 @@ and raw language predictions by normalized text hash. Model revision, precision,
 and concept-anchor version are part of each cache namespace, so stale results
 cannot cross a model change. `data/cache/` remains local to each workstation.
 
+### Optional Codex Defaults
+
+For coding work on Hometown XR, the preferred model is **GPT-6.3 Astra**
+with **Extra High** reasoning (`xhigh`). This setting is for Codex only.
+It does not change the extractor models, call an API, send stories to Codex,
+or affect GPU profiles. Running the extractor does not require Codex.
+
+From a trusted checkout on each PC, use Python 3.11+ to check the local
+preference. Run the second command only if the status is `missing` and
+you want to create it. No packages or GPU setup are required.
+
+```powershell
+python -I -B .\scripts\codex_project.py
+python -I -B .\scripts\codex_project.py --apply
+```
+
+The equivalent PowerShell commands are `.\scripts\codex-project.ps1` and
+`.\scripts\codex-project.ps1 -Apply`. Add `-PythonExecutable` with the path
+to a trusted interpreter to bypass automatic selection.
+
+The tool checks only `.codex/config.toml` in the checkout containing the
+script. `matched` and `created` return 0. `missing` or `different` returns 1.
+For `different`, review the existing file and set the two top-level keys
+`model = "gpt-6.3-astra"` and `model_reasoning_effort = "xhigh"` manually.
+Invalid or unsafe files return 2. Existing settings are never overwritten.
+If PowerShell returns no report, run the direct Python check above.
+
+Start a new Codex chat in the trusted checkout and confirm the selection.
+The file check does not verify account access or override an explicit chat
+selection. [Codex project settings](https://developers.openai.com/codex/config-basic/)
+stay local: Git, review ZIPs and workstation snapshots exclude `.codex/`.
+
 ## Workstation Safety
 
 The rest of this section describes the original Git mode, not USB mode.
@@ -441,23 +461,25 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 Use `-Profile 4090` or `-Profile 5090` on the corresponding PC. The proposed
 Windows runtime uses PyTorch `2.13.0+cu130`, Sentence Transformers `5.6.1`, and
-Transformers `5.10.4` on all three GPUs. Both GPU lock files intentionally pin
+Transformers `5.25.1` on all three GPUs. Both GPU lock files intentionally pin
 the same versions, including transitive Windows runtime dependencies. Add
 `-Tune` for a quick hardware benchmark or `-Dev` for the test toolchain.
 
-**Migration candidate, not rollout approval:** the 3080 semantic comparison
-and repeated real-source benchmark passed. Human evaluation, historical-audit
-resolution, and matching 4090/5090 evidence are still required. Keep this change
-in a separate worktree and
-environment until the existing migration gate passes. See
+**Migration candidate, not rollout approval:** the patched stack matched all
+400 baseline samples in a local 3080 FP16 check. This is not a new three-GPU
+evidence bundle. Human evaluation, historical review and fresh real-source
+benchmarks on the same candidate commit are still required. Use a separate
+checkout and environment until the existing migration gate passes. See
 [runtime validation and rollout](docs/security-runtime-validation.md).
 Do not upgrade the working environment just to clear GitHub alerts.
 
-Python 3.10 is no longer supported because patched Pillow and filelock require
-Python 3.11 or newer. Setup refuses an incompatible existing environment and
-does not delete it. Stop project processes and preserve the old `.venv` under
-a backup name before an approved migration; never copy a virtual environment
-between PCs. Use an NVIDIA driver compatible with CUDA 13.0.
+The text-only runtime does not need [Pillow](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).
+Removing it from the manifests does not remove it from an old environment.
+Setup and installed-profile checks reject leftover Pillow; use a clean
+`.venv` instead of modifying the working one. The
+[Transformers fix](https://github.com/advisories/GHSA-p9cj-vqc4-6qf6) also
+requires coordinated Hub, tokenizer and kernel dependencies. Use 64-bit
+Python 3.11 or 3.12 and a CUDA 13.0 compatible driver.
 
 Result-sensitive model packages remain excluded from automatic Dependabot
 updates. CI checks the profile contract on Python 3.11 and 3.12 on Windows and
@@ -598,6 +620,7 @@ resolve the project root regardless of the caller's current directory:
 
 | Script | Purpose |
 | --- | --- |
+| `.\scripts\codex-project.ps1` | Check optional coding preferences; `-Apply` creates a missing checkout config |
 | `.\scripts\setup.ps1 -Profile 3080` | Create/update the runtime and run diagnostics |
 | `.\scripts\setup.ps1 -Profile 3080 -Tune -Dev` | Also tune this PC and install development tools |
 | `.\scripts\run.ps1 -Profile 3080 run --all` | Start or resume using the selected hardware profile |
@@ -656,7 +679,7 @@ resolve the project root regardless of the caller's current directory:
 | `.\scripts\model-migration.ps1 -Action plan` | Gate model-stack changes on labels, audits, snapshots, and three-GPU benchmarks |
 | `.\scripts\dependency-audit.ps1` | Validate profile pins and audit all four pinned manifests |
 | `.\scripts\validate-runtime.ps1 -Profile 3080` | Validate the candidate on the actual GPU and export portable evidence without changing tuning |
-| `.\scripts\validate-gpu.ps1 -Store E:\HometownXR-store -Profile 4090` | Preview a new checkout at runtime 430a82aa; add `-Apply` to validate and return evidence |
+| `.\scripts\validate-gpu.ps1 -Store E:\HometownXR-store -Profile 4090` | Inspect the historical 430a82aa kit only; not the patched runtime |
 | `.\scripts\checkpoint.ps1 -Message "checkpoint: hand off crawler state"` | Verify, compact, commit, push, and confirm a checkpoint |
 | `.\scripts\test.ps1` | Run tests, lint, and compilation checks |
 
@@ -1522,7 +1545,7 @@ Run the dependency contract and advisory gate with:
 ```
 
 The default audit checks every pinned entry in both Windows runtime locks,
-including dependencies such as Pillow, filelock, and urllib3. CUDA wheel
+including dependencies such as Transformers, filelock, and urllib3. CUDA wheel
 versions are checked against their upstream Torch release (for example,
 `2.13.0+cu130` against `2.13.0`); this is an advisory lookup, not a GPU install
 or compatibility test. It does not resolve unpinned Linux-only CUDA packages

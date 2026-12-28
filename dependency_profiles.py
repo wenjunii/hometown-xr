@@ -18,17 +18,17 @@ EXPECTED_PINS = {
     "project": {
         "sentence-transformers": "5.6.1",
         "torch": "2.13.0",
-        "transformers": "5.10.4",
+        "transformers": "5.25.1",
     },
     "legacy": {
         "sentence-transformers": "5.6.1",
         "torch": "2.13.0+cu130",
-        "transformers": "5.10.4",
+        "transformers": "5.25.1",
     },
     "5090": {
         "sentence-transformers": "5.6.1",
         "torch": "2.13.0+cu130",
-        "transformers": "5.10.4",
+        "transformers": "5.25.1",
     },
 }
 
@@ -37,6 +37,7 @@ MIGRATION_GATED_DEPENDENCIES = frozenset(
         "fasttext-wheel",
         "ftfy",
         "huggingface-hub",
+        "kernels",
         "mpmath",
         "numpy",
         "pyarrow",
@@ -251,6 +252,9 @@ def validate_dependency_profiles(
         "5090": blackwell,
         "test": test,
     }
+    for scope, pins in sets.items():
+        if "pillow" in pins:
+            errors.append(f"{scope} must not include Pillow in the text-only runtime")
     for scope, expected_scope in EXPECTED_PINS.items():
         actual_scope = project if scope == "project" else sets[scope]
         for package, expected in expected_scope.items():
@@ -318,6 +322,12 @@ def installed_dependency_status(profile: str) -> dict:
     packages = tuple(sorted(expected))
     installed: dict[str, str | None] = {}
     errors = []
+    try:
+        pillow = importlib.metadata.version("pillow")
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    else:
+        errors.append(f"found Pillow {pillow}; use a fresh text-only environment")
     for package in packages:
         try:
             installed[package] = importlib.metadata.version(package)
