@@ -1,6 +1,10 @@
 <#
 .SYNOPSIS
 Prepare, verify, export, or restore a local workstation snapshot.
+.DESCRIPTION
+Wait for the Python report. A blocked prepare returns its reason and exit
+code 1. If a report is missing, check the destination and store before
+retrying any command that used -Apply.
 .EXAMPLE
 .\scripts\transfer.ps1 -Action source-check -Source C:\Projects\hometown-3080 -PythonExecutable $Python
 
@@ -107,10 +111,15 @@ if ($SnapshotReceipt) { $Arguments += @("--snapshot-receipt", $SnapshotReceipt) 
 if ($Apply) { $Arguments += "--yes" }
 Push-Location $Root
 try {
-    & $Python @PrefixArguments @Arguments
+    # Wait for native stdout without buffering the progress stream on stderr.
+    $Report = & $Python @PrefixArguments @Arguments | Out-String
     $Code = $LASTEXITCODE
 }
 finally {
     Pop-Location
 }
+if ($null -eq $Code -or ($Code -eq 0 -and [string]::IsNullOrWhiteSpace($Report))) {
+    throw "No transfer report received. Check the source and destination before retrying."
+}
+if ($Report) { $Report.TrimEnd() }
 exit $Code

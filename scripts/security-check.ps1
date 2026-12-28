@@ -43,14 +43,19 @@ if (-not (Test-Path -LiteralPath $Python)) {
 
 Push-Location $Root
 try {
-    & $Python @PrefixArguments -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
+    & $Python @PrefixArguments -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Credential scanning requires a working Python 3.10+ interpreter. No files were staged or changed."
     }
-    & $Python @PrefixArguments (Join-Path $Root "credential_guard.py") --scope $Scope
-    if ($LASTEXITCODE -ne 0) {
-        throw "Credential scan failed with exit code $LASTEXITCODE."
+    $Report = & $Python @PrefixArguments (Join-Path $Root "credential_guard.py") --scope $Scope | Out-String
+    $Code = $LASTEXITCODE
+    if ($Code -ne 0) {
+        throw "Credential scan failed with exit code $Code."
     }
+    if ([string]::IsNullOrWhiteSpace($Report)) {
+        throw "No credential scan report received. Do not publish."
+    }
+    $Report.TrimEnd()
 }
 finally {
     Pop-Location

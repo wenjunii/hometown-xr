@@ -1,6 +1,9 @@
 <#
 .SYNOPSIS
 Build, verify or compare a review-only code ZIP without transferring research data.
+.DESCRIPTION
+Wait for the Python report and return its exit code. Never open a ZIP on
+exit code alone: require verified: true and the independently trusted pins.
 .EXAMPLE
 .\scripts\review-kit.ps1 -Commit $Commit -Archive C:\Private\hometown-review-only.zip
 .EXAMPLE
@@ -76,5 +79,11 @@ if ($Action -eq "compare") {
 foreach ($Ancestor in $RequireAncestor) {
     $Arguments += @("--require-ancestor", $Ancestor)
 }
-& $Python @Prefix @Arguments
-exit $LASTEXITCODE
+# Piping to a cmdlet makes PowerShell wait for Windows launchers before reading the exit code.
+$Report = & $Python @Prefix @Arguments | Out-String
+$Code = $LASTEXITCODE
+if ($null -eq $Code -or ($Code -eq 0 -and [string]::IsNullOrWhiteSpace($Report))) {
+    throw "No review kit report received. Check -PythonExecutable before continuing."
+}
+if ($Report) { $Report.TrimEnd() }
+exit $Code
