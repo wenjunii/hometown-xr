@@ -1,22 +1,16 @@
 <#
 .SYNOPSIS
-Preview or run the pinned GPU candidate in a new local checkout.
+Inspect a pinned GPU validation kit. The November 2026 runtime is retired.
 .DESCRIPTION
 Use the prepared USB store after verifying its receipt and stopping project
-writers. Preview is the default. Apply requires the matching physical GPU,
-Git/Git LFS, and a nonexistent destination outside the store. The runtime stays
-pinned to 430a82aa; FP16, dependency audits, model limits, and the five-source,
-seven-worker benchmark are unchanged. Successful evidence is hash-checked into
-a new validation/returns folder. This never approves a migration or exports
-the validation checkpoint as production data. The original USB kit is untouched.
+writers. Preview is the default. The historical kit remains pinned to
+430a82aa. Its vulnerable dependencies must not be installed; applying it
+requires a newly prepared launcher and matching receipt for a patched commit.
+This never approves migration or modifies the original USB kit.
 .EXAMPLE
 .\scripts\validate-gpu.ps1 -Store E:\HometownXR-store -Profile 4090
 
 Preview the pinned checkout and evidence path without installing anything.
-.EXAMPLE
-.\scripts\validate-gpu.ps1 -Store E:\HometownXR-store -Profile 4090 -Apply
-
-Validate on the actual 4090 and return its evidence after every check passes.
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -31,6 +25,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Commit = '430a82aa88a402df71b337b43ec5f68ac78921ef'
+# Keep this denial independent of the receipt and any future change to the active pin.
+$Retired = $Commit -eq '430a82aa88a402df71b337b43ec5f68ac78921ef'
 $Store = [IO.Path]::GetFullPath($Store)
 if (-not $Destination) {
     $Destination = Join-Path $HOME "hometown-xr-$Profile-430a82aa-validation-20261110"
@@ -62,6 +58,7 @@ if (-not $Apply) {
         profile = $Profile
         destination = $Destination
         candidate_commit = $Commit
+        runtime_retired = $Retired
         required_precision = 'fp16'
         evidence = $Evidence
         production_data_changed = $false
@@ -78,6 +75,9 @@ $Gpu = $GpuOutput | Select-Object -First 1
 if ($null -eq $GpuExitCode -or $GpuExitCode -ne 0 -or
     [string]::IsNullOrWhiteSpace($Gpu) -or $Gpu -notmatch [regex]::Escape($Profile)) {
     throw "GPU precheck failed: query exit '$GpuExitCode', GPU '$Gpu', requested $Profile. Nothing was cloned or installed."
+}
+if ($Retired) {
+    throw "Retired runtime: this kit pins vulnerable Pillow and Transformers. Prepare a new validation kit. Nothing was cloned or installed."
 }
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git and Git LFS are required.' }
 git lfs version | Out-Null

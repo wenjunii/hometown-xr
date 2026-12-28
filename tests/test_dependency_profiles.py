@@ -38,7 +38,11 @@ def test_transformers_stays_compatible_across_profiles():
         legacy["transformers"],
         blackwell["transformers"],
     }
-    assert versions == {"5.10.4"}
+    assert versions == {"5.25.1"}
+    for pins in (project, runtime, legacy, blackwell):
+        assert pins["huggingface-hub"] == "2.4.0"
+        assert pins["tokenizers"] == "0.23.3"
+        assert pins["kernels"] == "0.19.3"
 
 
 def test_dependency_policy_is_current_and_profiles_are_valid():
@@ -110,11 +114,39 @@ def test_dependabot_policy_does_not_accept_comments_or_version_limited_ignores(t
 
 def test_installed_profile_checks_transitive_security_pins(monkeypatch):
     monkeypatch.setattr(dependency_profiles, "read_requirements", lambda path: (
-        {"torch": "2.13.0+cu130", "pillow": "13.0.0"}, [],
+        {"torch": "2.13.0+cu130", "httpx2": "2.18.4"}, [],
     ))
-    monkeypatch.setattr(dependency_profiles.importlib.metadata, "version", lambda name: {
-        "torch": "2.13.0+cu130", "pillow": "12.3.0",
-    }[name])
+
+    def version(name):
+        if name == "pillow":
+            raise dependency_profiles.importlib.metadata.PackageNotFoundError(name)
+        return {"torch": "2.13.0+cu130", "httpx2": "2.18.2"}[name]
+
+    monkeypatch.setattr(dependency_profiles.importlib.metadata, "version", version)
     result = dependency_profiles.installed_dependency_status("3080")
     assert not result["valid"]
-    assert result["errors"] == ["installed pillow is 12.3.0; 3080 requires 13.0.0"]
+    assert result["errors"] == ["installed httpx2 is 2.18.2; 3080 requires 2.18.4"]
+
+
+def test_installed_profile_rejects_pillow_left_over_from_older_lock(monkeypatch):
+    pins, _ = read_requirements("requirements-lock-5090.txt")
+    monkeypatch.setattr(
+        dependency_profiles.importlib.metadata, "version",
+        {**pins, "pillow": "13.0.0"}.__getitem__,
+    )
+    result = dependency_profiles.installed_dependency_status("5090")
+    assert not result["valid"]
+    assert result["errors"] == ["found Pillow 13.0.0; use a fresh text-only environment"]
+
+
+def test_profile_rejects_pillow_even_if_only_added_to_dev_requirements(monkeypatch):
+    def add_pillow(path):
+        pins, options = read_requirements(path)
+        if path.name == "requirements-test.txt":
+            pins["pillow"] = "13.0.0"
+        return pins, options
+
+    monkeypatch.setattr(dependency_profiles, "read_requirements", add_pillow)
+    report = validate_dependency_profiles()
+    assert not report["valid"]
+    assert "test must not include Pillow in the text-only runtime" in report["errors"]

@@ -35,6 +35,7 @@ updates:
           - fasttext-wheel
           - ftfy
           - huggingface-hub
+          - kernels
           - mpmath
           - numpy
           - pyarrow
@@ -53,6 +54,7 @@ updates:
       - dependency-name: fasttext-wheel
       - dependency-name: ftfy
       - dependency-name: huggingface-hub
+      - dependency-name: kernels
       - dependency-name: mpmath
       - dependency-name: numpy
       - dependency-name: pyarrow

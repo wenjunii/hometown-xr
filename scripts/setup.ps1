@@ -108,6 +108,16 @@ try {
         )
     }
 
+    # Installing the new lock would leave an older, unused Pillow behind.
+    & $VenvPython -I -B -c (
+        "from importlib.util import find_spec; raise SystemExit(int(find_spec('PIL') is not None))"
+    )
+    if ($LASTEXITCODE -ne 0) {
+        throw (
+            "Cannot confirm a Pillow-free environment. Preserve this .venv and " +
+            "use a fresh isolated checkout for the text-only runtime. Nothing was uninstalled."
+        )
+    }
     & $VenvPython -m pip install --upgrade pip
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $InstallProfile = Resolve-InstallProfile

@@ -50,6 +50,7 @@ def test_preview_keeps_exact_pin_and_does_not_create_checkout(launcher):
     assert run.returncode == 0, run.stdout + run.stderr
     preview = json.loads(run.stdout)
     assert preview["candidate_commit"] == RUNTIME_PIN
+    assert preview["runtime_retired"] is True
     assert preview["required_precision"] == "fp16"
     assert preview["applied"] is False
     assert not launcher[3].exists()
@@ -77,18 +78,17 @@ def test_gpu_guard_rejects_bad_or_missing_native_result(launcher, gpu, exit_code
 
 
 @pytest.mark.parametrize("profile", ["4090", "5090"])
-def test_gpu_success_overwrites_stale_exit_status_before_clone(launcher, profile):
+def test_gpu_success_overwrites_stale_exit_status_but_retired_pin_cannot_clone(launcher, profile):
     prefix = (
         "$global:LASTEXITCODE = 37\n"
         "function nvidia-smi { $global:LASTEXITCODE = 0; "
         f"'NVIDIA GeForce RTX {profile}' }}\n"
-        "function git { param([string]$Action) "
-        "if ($Action -eq 'lfs') { $global:LASTEXITCODE = 0; return } "
-        "throw 'CLONE_REACHED_WITHOUT_NETWORK' }"
+        "function git { throw 'Git must not run for a retired runtime' }"
     )
     run = invoke(launcher, prefix, apply=True, profile=profile)
     assert run.returncode != 0
-    assert "CLONE_REACHED_WITHOUT_NETWORK" in run.stdout + run.stderr
+    assert "Retired runtime" in run.stdout + run.stderr
+    assert "Git must not run" not in run.stdout + run.stderr
     assert "GPU precheck failed" not in run.stdout + run.stderr
     assert not launcher[3].exists()
 

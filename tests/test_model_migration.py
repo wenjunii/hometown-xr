@@ -15,7 +15,7 @@ PIN = "a" * 40
 MODEL_LIBRARIES = {
     "torch": "2.13.0+cu130",
     "sentence-transformers": "5.6.1",
-    "transformers": "5.10.4",
+    "transformers": "5.25.1",
 }
 
 

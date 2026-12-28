@@ -19,9 +19,10 @@ validate the candidate in a different checkout with its own environment.
 
 Use the exact runtime commit named by the prepared validation kit, not a moving
 branch head. Evidence from another commit remains historical evidence; do not
-rename it or silently reuse it as a fresh run. The README's prepared-validation
-section identifies the current pin and the USB guide explains the receiver and
-validation steps separately.
+rename it or silently reuse it as a fresh run. The November USB validation
+kit at `430a82aa` predates the Pillow removal and Transformers upgrade. Keep
+it for reference only. The patched stack needs a new validation pin and fresh
+GPU evidence; the production-data receiver is a separate workflow.
 
 Never export the isolated validation checkout into the authoritative production
 store: its benchmark checkpoint is test data, not the latest research state.
