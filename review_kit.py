@@ -124,6 +124,11 @@ def _inventory(root: Path, commit: str) -> dict[str, tuple[str, str, int]]:
     return entries
 
 
+def _blob_id(content: bytes, object_format: str) -> str:
+    header = f"blob {len(content)}\0".encode("ascii")
+    return hashlib.new(object_format, header + content).hexdigest()
+
+
 def _build_zip(root: Path, commit: str, object_format: str, entries: dict) -> bytes:
     names = sorted(entries)
     request = "".join(f"{entries[name][1]}\n" for name in names).encode("ascii")
@@ -136,8 +141,7 @@ def _build_zip(root: Path, commit: str, object_format: str, entries: dict) -> by
             if objects.readline() != f"{oid} blob {size}\n".encode("ascii"):
                 raise ValueError(f"unexpected Git object for {name}")
             content = objects.read(size)
-            header = f"blob {size}\0".encode("ascii")
-            if objects.read(1) != b"\n" or hashlib.new(object_format, header + content).hexdigest() != oid:
+            if objects.read(1) != b"\n" or _blob_id(content, object_format) != oid:
                 raise ValueError(f"Git blob could not be verified: {name}")
             _check_code(name, content)
             member = zipfile.ZipInfo(_zip_prefix(commit) + name)
@@ -210,7 +214,7 @@ def build_review_kit(
     }
 
 
-def _verify_entries(archive: zipfile.ZipFile, commit: str) -> int:
+def _verify_entries(archive: zipfile.ZipFile, commit: str, git_root: Path | None) -> int:
     if archive.comment != commit.encode("ascii"):
         raise ValueError("recorded commit does not match the expected commit")
     entries = archive.infolist()
@@ -256,18 +260,37 @@ def _verify_entries(archive: zipfile.ZipFile, commit: str) -> int:
     if not files or not directories <= parents | {""}:
         raise ValueError("review ZIP contains no code or unexpected directories")
 
+    expected = None
+    if git_root is not None:
+        object_format = _git(git_root, "rev-parse", "--show-object-format").decode("ascii").strip()
+        _commit(git_root, commit, hashlib.new(object_format).digest_size * 2)
+        expected = _inventory(git_root, commit)
+        if files.keys() != expected.keys():
+            raise ValueError("review ZIP file list differs from the pinned Git commit")
+
     # Reading by ZipInfo checks the member headers and CRC without extracting.
     for member in entries:
         payload = archive.read(member)
         if len(payload) != member.file_size:
             raise ValueError("review ZIP member length is invalid")
-        if not member.is_dir():
-            _check_code(member.filename[len(prefix):], payload)
+        if member.is_dir():
+            continue
+        name = member.filename[len(prefix):]
+        _check_code(name, payload)
+        if expected is not None:
+            mode, oid, size = expected[name]
+            if (
+                member.external_attr >> 16 != int(mode, 8) or len(payload) != size
+                or _blob_id(payload, object_format) != oid
+            ):
+                raise ValueError(f"review ZIP file differs from the pinned Git commit: {name}")
     return len(files)
 
 
-def verify_review_kit(path: Path, commit: str, expected_sha256: str) -> dict:
-    """Check a ZIP against trusted pins without using Git or writing files."""
+def verify_review_kit(
+    path: Path, commit: str, expected_sha256: str, *, git_root: Path | None = None,
+) -> dict:
+    """Check trusted pins offline, optionally checking the exact local Git inventory too."""
     commit = _commit_id(commit)
     expected_sha256 = expected_sha256.lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
@@ -284,7 +307,7 @@ def verify_review_kit(path: Path, commit: str, expected_sha256: str) -> dict:
         raise ValueError("review ZIP checksum does not match the expected SHA-256")
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            files = _verify_entries(archive, commit)
+            files = _verify_entries(archive, commit, git_root)
     except (zipfile.BadZipFile, EOFError, NotImplementedError, zlib.error):
         raise ValueError("invalid or corrupt review ZIP") from None
     return {
@@ -292,6 +315,7 @@ def verify_review_kit(path: Path, commit: str, expected_sha256: str) -> dict:
         "kind": "hometown-xr-code-review-zip-verification",
         "review_only": True,
         "verified": True,
+        "git_files_verified": git_root is not None,
         "commit": commit,
         "archive": path.name,
         "files": files,
@@ -367,23 +391,26 @@ def compare_review_kit(
     """Compare pinned code with local Git HEAD; do not authorize deployment or a transfer."""
     from portable_transfer import compare_local_checkpoint
 
-    kit = verify_review_kit(archive, commit, expected_sha256)
+    kit = verify_review_kit(archive, commit, expected_sha256, git_root=root)
     head = _commit_id(_git(root, "rev-parse", "--verify", "HEAD").decode().strip())
-    pinned = _commit(root, kit["commit"], len(head))
+    pinned = kit["commit"]
     historical = _commit(root, validation_commit, len(head))
     current = _inventory(root, head)
+    head_tree = _git(root, "rev-parse", "--verify", f"{head}^{{tree}}")
 
     def changes(base: str) -> dict:
-        before = _inventory(root, base)
+        same_tree = base == head or _git(root, "rev-parse", "--verify", f"{base}^{{tree}}") == head_tree
+        before = current if same_tree else _inventory(root, base)
         names = sorted(name for name in before.keys() | current.keys() if before.get(name) != current.get(name))
         return {
-            "commit": base, "same_commit": base == head,
+            "commit": base, "same_commit": base == head, "same_tree": same_tree,
             "changed_files": len(names),
             "changed_manifests": [
                 name for name in names if name == "pyproject.toml" or name.endswith(".txt")
             ],
         }
 
+    kit_changes = changes(pinned)
     private = [_private_review_status(path, source) for path in review_directories]
     production = (compare_local_checkpoint(source, snapshot_receipt=snapshot_receipt)
                   if snapshot_receipt else compare_local_checkpoint(source))
@@ -392,14 +419,15 @@ def compare_review_kit(
         changed_paths.update(name for name in _git(root, *args).decode().split("\0") if name and _selected(name))
     result = {
         "action": "compare", "applied": False, "review_only": True,
-        "local_committed_head": head, "kit": changes(pinned),
+        "local_committed_head": head, "kit": kit_changes,
         "validation_reference": changes(historical),
-        "archive_checksum_verified": True,
+        "archive_checksum_verified": True, "git_files_verified": kit["git_files_verified"],
         "gpu_evidence_verified": False, "deployment_approved": False,
         "production": production, "uncommitted_code_files": len(changed_paths),
         "private_reviews": private, "transfer_approved": False,
         "attention": [reason for reason, needed in (
-            ("review_zip_outdated", pinned != head),
+            ("review_zip_outdated", kit_changes["changed_files"] > 0),
+            ("review_zip_pin_differs", pinned != head and not kit_changes["changed_files"]),
             ("uncommitted_code", bool(changed_paths)),
             ("validation_pin_differs", historical != head),
             ("production_code_changed_or_unknown", production.get("code_matches_checkpoint") is not True),
@@ -426,8 +454,11 @@ def main() -> None:
     parser.add_argument("--archive", required=True, type=Path, help="Review ZIP path")
     parser.add_argument("--require-ancestor", action="append", default=[])
     parser.add_argument("--expected-sha256", help="Trusted code ZIP checksum for verification")
+    parser.add_argument("--check-git", action="store_true", help="verify ZIP files against the local pinned Git commit")
     args = parser.parse_args()
     try:
+        if args.check_git and args.action != "verify":
+            parser.error("--check-git is only for verify; compare always checks Git")
         if args.action != "compare" and (
             args.source or args.validation_commit or args.review_directory or args.snapshot_receipt
         ):
@@ -443,7 +474,10 @@ def main() -> None:
         elif args.action == "verify":
             if args.expected_sha256 is None or args.require_ancestor:
                 parser.error("verify requires --expected-sha256 and does not accept --require-ancestor")
-            report = verify_review_kit(args.archive, args.commit, args.expected_sha256)
+            report = verify_review_kit(
+                args.archive, args.commit, args.expected_sha256,
+                git_root=Path(__file__).resolve().parent if args.check_git else None,
+            )
         else:
             if args.expected_sha256 is not None:
                 parser.error("--expected-sha256 is valid only for verify")

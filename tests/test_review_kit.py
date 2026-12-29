@@ -102,6 +102,9 @@ def test_compare_marks_stale_code_and_locks_without_certifying_runtime(history, 
     monkeypatch.setattr(portable_transfer, "compare_local_checkpoint", lambda source: {"data_matches_checkpoint": True})
     result = review_kit.compare_review_kit(root, archive, old, kit["sha256"], root, new)
     assert result["local_committed_head"] == new
+    assert result["git_files_verified"] and not result["kit"]["same_tree"]
+    assert "review_zip_outdated" in result["attention"]
+    assert "review_zip_pin_differs" not in result["attention"]
     assert not result["kit"]["same_commit"] and result["kit"]["changed_files"] == 1
     assert result["kit"]["changed_manifests"] == ["requirements-lock.txt"]
     assert result["validation_reference"]["same_commit"]
@@ -109,6 +112,59 @@ def test_compare_marks_stale_code_and_locks_without_certifying_runtime(history, 
     assert not result["applied"] and result["production"]["data_matches_checkpoint"]
     with pytest.raises(ValueError, match="checksum"):
         review_kit.compare_review_kit(root, archive, old, "0" * 64, root, new)
+
+
+@pytest.mark.parametrize("outside_kit", [False, True])
+def test_compare_distinguishes_pin_drift_from_review_file_changes(history, tmp_path, monkeypatch, outside_kit):
+    import portable_transfer
+
+    root, _, previous = history
+    if outside_kit:
+        (root / "docs/notes.json").write_bytes(b"{}")
+        pinned = commit_files(root)
+    else:
+        git(root, "commit", "--allow-empty", "-qm", "Different commit, identical tree")
+        pinned = git(root, "rev-parse", "HEAD").decode().strip()
+    archive = tmp_path / "review.zip"
+    kit = build_review_kit(root, pinned, archive)
+    git(root, "switch", "--detach", previous)
+    monkeypatch.setattr(portable_transfer, "compare_local_checkpoint", lambda source: {})
+    result = review_kit.compare_review_kit(root, archive, pinned, kit["sha256"], root, pinned)
+    assert result["git_files_verified"] and not result["kit"]["same_commit"]
+    assert result["kit"]["same_tree"] == (not outside_kit)
+    assert result["kit"]["changed_files"] == 0
+    assert "review_zip_outdated" not in result["attention"]
+    assert {"review_zip_pin_differs", "validation_pin_differs"} <= set(result["attention"])
+    assert not result["gpu_evidence_verified"] and not result["transfer_approved"]
+
+
+@pytest.mark.parametrize("change", ["bytes", "mode", "missing", "extra"])
+def test_git_check_rejects_repacked_files_even_with_matching_zip_hash(history, tmp_path, change):
+    root, _, pinned = history
+    original = tmp_path / "original.zip"
+    archive = tmp_path / "review.zip"
+    build_review_kit(root, pinned, original)
+    prefix = f"hometown-xr-{pinned[:8]}-review-only/"
+    with zipfile.ZipFile(original) as src, zipfile.ZipFile(archive, "w") as dest:
+        dest.comment = src.comment
+        for member in src.infolist():
+            payload = src.read(member)
+            if member.filename == prefix + "README.md":
+                if change == "missing":
+                    continue
+                if change == "bytes":
+                    payload = b"X" + payload[1:]
+                if change == "mode":
+                    member.external_attr ^= 0o111 << 16
+            dest.writestr(member, payload)
+        if change == "extra":
+            dest.writestr(prefix + "extra.py", b"# Extra file\n")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert not verify_review_kit(archive, pinned, digest)["git_files_verified"]
+    with pytest.raises(ValueError, match="differs from the pinned Git commit"):
+        verify_review_kit(archive, pinned, digest, git_root=root)
+    with pytest.raises(ValueError, match="differs from the pinned Git commit"):
+        review_kit.compare_review_kit(root, archive, pinned, digest, root, pinned)
 
 
 def test_handoff_flags_private_decisions_without_showing_them(history, tmp_path, monkeypatch):
@@ -194,10 +250,30 @@ def test_verify_built_zip_without_git(history, tmp_path, monkeypatch):
     monkeypatch.setattr(review_kit, "_git", unexpected_git)
     report = verify_review_kit(path, commit.upper(), built["sha256"].upper())
     assert report["verified"] and report["review_only"]
+    assert not report["git_files_verified"]
     assert report["commit"] == commit
     assert report["files"] == built["files"]
     assert path.read_bytes() == original
     assert {entry.name for entry in tmp_path.iterdir()} == {"source", "review.zip"}
+
+
+def test_powershell_sender_verifies_against_git_from_another_directory(history, tmp_path):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is not installed")
+    root, _, commit = history
+    archive = tmp_path / "code review.zip"
+    kit = build_review_kit(root, commit, archive)
+    for name in ("review_kit.py", "credential_guard.py", "scripts/review-kit.ps1"):
+        shutil.copyfile(Path(review_kit.__file__).parent / name, root / name)
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-File", str(root / "scripts/review-kit.ps1"),
+         "-Action", "verify", "-CheckGit", "-PythonExecutable", sys.executable,
+         "-Commit", commit, "-Archive", archive.name, "-ExpectedSha256", kit["sha256"]],
+        cwd=tmp_path, capture_output=True, text=True, timeout=90 if sys.platform == "win32" else 30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["git_files_verified"] is True
 
 
 PIN = "a" * 40
