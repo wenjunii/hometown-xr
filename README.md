@@ -149,6 +149,28 @@ private evidence, and local environments. Every selected file is checked
 against its Git blob and scanned for known credential patterns. Existing
 ZIPs are never overwritten.
 
+### Check The ZIP Against Git
+
+On the sending PC, use the maintained checkout and the full commit and
+SHA-256 recorded when building the ZIP. This compares the archive with
+the pinned Git objects, even if the checkout has moved on.
+
+```powershell
+$TrustedHash = '<64 hexadecimal SHA-256 digits from the trusted build report>'
+$Checked = .\scripts\review-kit.ps1 -Action verify -CheckGit -Commit $Commit `
+  -Archive $Zip -ExpectedSha256 $TrustedHash | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$Checked.verified -or !$Checked.git_files_verified) {
+    throw 'Review ZIP does not match the pinned Git files.'
+}
+$Checked | Select-Object commit, files, bytes, sha256
+```
+
+This checks the complete code-only file list, file modes and exact Git
+bytes, not local edits or checkout line endings. It fails if the commit
+is unavailable locally. It does not download missing objects, extract the
+archive, update the ZIP or approve a transfer. Keep the existing ZIP and
+trusted pins together as one version. Build a new ZIP to include later edits.
+
 ### Verify A Review ZIP Offline
 
 Keep the full commit and SHA-256 from the sender's trusted preparation
@@ -190,8 +212,9 @@ PowerShell wait for the report before checking the exit code. Check the
 same fields as above. Use one cumulative ZIP for updates already verified
 as ancestors. A later GitHub push does not change a prepared ZIP or its hash.
 
-Verification uses Python without Git or network access. It compares the
-checksum and recorded commit, checks the code-only paths and member CRCs,
+Without `-CheckGit`, verification uses Python without Git or network access.
+It reports `git_files_verified: false` (older detached verifiers omit this
+field). It compares the checksum and recorded commit, checks paths and CRCs,
 and writes no files. Require exit code zero and `"verified": true` before
 opening the ZIP. A matching `Get-FileHash` alone does not check its contents.
 
@@ -210,11 +233,21 @@ the local committed `HEAD` and the commit recorded in the GPU evidence:
   -Source 'C:\Projects\hometown-3080' -ValidationCommit '<full historical GPU evidence commit>'
 ```
 
-This verifies the ZIP checksum, lists changed dependency manifests, and
-compares the source's portable code and research data to its last local
-checkpoint. A different commit means the kit or evidence is **not pinned
-to this revision**. The `attention` list also flags uncommitted changes in
-the review kit's file set. Optional compare arguments:
+Compare automatically performs the sender's Git check, lists changed
+dependency manifests, and compares production code and data to the last
+local checkpoint. Interpret the `attention` list as follows:
+
+- `review_zip_outdated`: the pinned and current commits differ in files
+  included in the kit. Check `kit.changed_files` and `kit.changed_manifests`.
+- `review_zip_pin_differs`: the commits differ, but the packaged files match.
+  `kit.same_tree: true` means the entire committed tree is identical (for
+  example, a feature commit and its merge). Otherwise only files outside
+  the kit differ. Keep using the ZIP's actual commit for verification.
+- `uncommitted_code`: the working checkout has unpublished changes in the
+  kit's file set. Neither comparison includes those edits in the ZIP.
+
+Even with identical files, a different commit does **not** satisfy an exact
+GPU validation pin. Optional compare arguments:
 
 - `-ReviewDirectory @('C:\Private\earlier','C:\Private\current')` checks
   `review.json` candidate counts, the last decision for each story/evidence

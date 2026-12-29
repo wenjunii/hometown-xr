@@ -13,6 +13,11 @@ Verify a transferred code ZIP from a trusted copy of this script. The
 verification mode does not need Git and does not extract any files.
 All actions accept an explicit Python 3.10+ path to bypass automatic discovery.
 .EXAMPLE
+.\scripts\review-kit.ps1 -Action verify -CheckGit -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
+
+On the sender, verify the exact file set, modes and bytes against the pinned
+local commit. Omit CheckGit for detached offline verification on the receiver.
+.EXAMPLE
 .\scripts\review-kit.ps1 -Action compare -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -Source $Production -ValidationCommit $GpuPin -ReviewDirectory $Private -SnapshotReceipt $Receipt
 
 ReviewDirectory and SnapshotReceipt are optional offline checks. Inspect
@@ -36,10 +41,14 @@ param(
     [string[]]$ReviewDirectory,
     [ValidateNotNullOrEmpty()]
     [string]$SnapshotReceipt,
-    [string]$PythonExecutable
+    [string]$PythonExecutable,
+    [switch]$CheckGit
 )
 
 $ErrorActionPreference = "Stop"
+if ($CheckGit -and $Action -ne "verify") {
+    throw "CheckGit is only for verify. Compare always checks Git."
+}
 if ($Action -eq "compare") {
     if (-not $Source -or -not $ValidationCommit -or -not $ExpectedSha256 -or $RequireAncestor.Count) {
         throw "Compare requires Source, ValidationCommit and ExpectedSha256, without RequireAncestor."
@@ -80,6 +89,7 @@ $Arguments = @(
     "--commit", $Commit, "--archive", $Archive
 )
 if ($ExpectedSha256) { $Arguments += @("--expected-sha256", $ExpectedSha256) }
+if ($CheckGit) { $Arguments += "--check-git" }
 if ($Action -eq "compare") {
     $Arguments += @("--source", $Source, "--validation-commit", $ValidationCommit)
     foreach ($Directory in $ReviewDirectory) { $Arguments += @("--review-directory", $Directory) }

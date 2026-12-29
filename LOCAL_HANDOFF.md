@@ -31,6 +31,9 @@ does not require rebuilding the unchanged production-data snapshot.
 
 For a separate [code review ZIP](README.md#prepare-a-code-review-zip), use
 `scripts/review-kit.ps1` with full commit IDs from a local Git checkout.
+On the sender, [check the ZIP against Git](README.md#check-the-zip-against-git)
+with `-Action verify -CheckGit`. A matching file set does not replace the
+actual ZIP commit or the GPU validation pin. Omit `-CheckGit` on a detached receiver.
 Before opening a received ZIP, use the [offline verification command](README.md#verify-a-review-zip-offline)
 with the separately trusted commit and code SHA-256. The ZIP and its checksum
 report are not a data snapshot, an import receipt, or a deployment approval.
