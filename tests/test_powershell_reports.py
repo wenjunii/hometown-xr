@@ -19,6 +19,8 @@ def pwsh():
 @pytest.mark.parametrize(("wrapper", "entry", "args"), [
     ("review-kit", "review_kit.py", ["-Commit", "a" * 40, "-Archive", "unused.zip"]),
     ("transfer", "portable_transfer.py", ["-Action", "source-check"]),
+    ("stories", "main.py", ["-Action", "quality"]),
+    ("stories", "main.py", ["-Action", "context-preview"]),
     ("codex-project", "scripts/codex_project.py", []),
     ("security-check", "credential_guard.py", ["-Scope", "staged"]),
 ])

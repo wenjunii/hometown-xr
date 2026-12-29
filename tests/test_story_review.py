@@ -281,7 +281,11 @@ def test_preview_wrapper_resolves_private_paths_from_callers_directory(tmp_path)
         "-PythonExecutable", sys.executable, "-Action", "context-preview",
         "-Export", source.name, "-Reviews", "private reviews.jsonl", "-IncludeGaps",
     ]
-    for name, previous in (("first report.json", []), ("next.json", ["-ResumeReport", "first report.json"])):
+    draft = tmp_path / "private copy.md"
+    for name, previous in (
+        ("first report.json", []),
+        ("next.json", ["-ResumeReport", "first report.json", "-ReadingCopy", draft.name]),
+    ):
         run = subprocess.run(
             [*args, *previous, "-Report", name], cwd=tmp_path,
             capture_output=True, text=True, timeout=WRAPPER_TIMEOUT,
@@ -289,4 +293,27 @@ def test_preview_wrapper_resolves_private_paths_from_callers_directory(tmp_path)
         assert run.returncode == 0, run.stderr
         report = json.loads((tmp_path / name).read_text(encoding="utf-8"))
         assert report["fetch_attempts"] == 0 and report["unattempted"] == 2
+    summary = json.loads(run.stdout)
+    assert Path(summary["reading_copy"]) == draft
+    assert summary["reading_copy_stories"] == 0 and "Not approved" in draft.read_text(encoding="utf-8")
     assert not (tmp_path / "private reviews.jsonl").exists()
+
+
+@pytest.mark.parametrize("worktree", [False, True])
+def test_preview_rejects_report_inside_git_before_loading_inputs(tmp_path, worktree):
+    root = Path(__file__).resolve().parents[1]
+    if worktree:
+        (tmp_path / ".git").write_text("gitdir: elsewhere")
+    else:
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main")
+    folder = tmp_path / "output"
+    folder.mkdir()
+    report = folder / "preview.json"
+    result = subprocess.run(
+        [sys.executable, "-B", str(root / "main.py"), "stories", "context-preview",
+         "--export", "missing.jsonl.gz", "--report", str(report)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=WRAPPER_TIMEOUT,
+    )
+    assert result.returncode != 0 and "outside Git" in result.stderr
+    assert not report.exists()

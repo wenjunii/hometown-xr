@@ -1140,7 +1140,7 @@ def main() -> None:
     context_preview.add_argument(
         "--fallback-limit", type=int, default=0, help="recorded WET scans after unavailable captures (0-2)"
     )
-    context_preview.add_argument("--report", type=Path, help="new private JSON report path")
+    context_preview.add_argument("--report", type=Path, help="new private JSON report path outside Git")
     context_preview.add_argument("--reading-copy", type=Path, help="new private Markdown draft beside the report")
     context_preview.add_argument("--resume-report", type=Path, action="append", default=[])
     context_preview.add_argument("--include-gaps", action="store_true", help="also check non-contiguous stories")
@@ -1656,6 +1656,7 @@ def main() -> None:
             parser.error(str(exc))
         print(json.dumps(result, indent=2))
     elif args.command == "stories" and args.stories_command == "context-preview":
+        from context_approvals import private_directory, write_reading_copy
         from story_context_preview import build_context_preview
         from story_context_review import MAX_REPORT_BYTES
         from story_review import DEFAULT_STORY_EXPORT, DEFAULT_STORY_REVIEWS
@@ -1663,15 +1664,13 @@ def main() -> None:
         if args.report and (args.report.exists() or not args.report.parent.is_dir()):
             parser.error("--report requires a new file in an existing directory")
         if args.reading_copy:
-            from context_approvals import private_directory
-
             folder = args.reading_copy.parent.resolve()
             if (not args.report or args.report.parent.resolve() != folder or args.reading_copy.exists()
                     or args.reading_copy.suffix.lower() != ".md" or args.reading_copy.resolve() == args.report.resolve()):
                 parser.error("--reading-copy needs a new .md beside --report in a private folder outside Git")
         try:
-            if args.reading_copy:
-                private_directory(folder)
+            if args.report:
+                private_directory(args.report.parent)
             result = build_context_preview(
                 args.export or DEFAULT_STORY_EXPORT,
                 short_export_path=args.short_export,
@@ -1694,7 +1693,6 @@ def main() -> None:
                 with args.report.open("xb") as handle:
                     handle.write(content)
                 if args.reading_copy:
-                    from context_approvals import write_reading_copy
                     from story_review import StoryReviewIndex
 
                     index = StoryReviewIndex(
@@ -1702,6 +1700,7 @@ def main() -> None:
                         short_export_path=args.short_export, context_report_path=args.report,
                     )
                     result["reading_copy_stories"] = write_reading_copy(args.reading_copy, index)
+                    result["reading_copy"] = str(args.reading_copy)
                 result = {
                     **{key: value for key, value in result.items() if key != "previews"},
                     "report": str(args.report),

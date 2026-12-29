@@ -10,8 +10,9 @@ it in an isolated checkout until the existing model-migration gate passes.
 Green CI is not approval to replace a production environment or merge the
 candidate without the required human evaluation and 4090/5090 measurements.
 
-For existing extractions, start with [story recovery and approval](#resume-recovery-and-review)
-or [human filter evaluation](#evaluation). Use [the handoff comparison](#check-for-drift)
+For existing extractions, [recover original gaps](#recover-original-gaps),
+[reopen a private batch offline](#reopen-a-batch-offline), or start
+[human filter evaluation](#evaluation). Use [the handoff comparison](#check-for-drift)
 before taking a prepared kit to another PC. GitHub sync covers code, tests,
 scripts and documentation only. Keep private reports and decisions outside Git.
 
@@ -1169,9 +1170,10 @@ original paragraph breaks within that match. It never selects a different
 date or similar-looking passage. Unavailable, ambiguous, or still-short
 captures stay unresolved. The report is private and review-only: it does not
 replace stories, change filters, or count as human evaluation.
-The `-Report` path must be a new file in an existing directory. Relative
-review paths passed to the PowerShell scripts resolve from the folder
-where you run the command. Keep reports in a private folder outside the checkout.
+The `-Report` path must be a new file in an existing private directory
+outside Git, even without `-ReadingCopy`. This is checked before archive
+requests. Relative review paths resolve from the folder where you run
+the PowerShell command. Console output can also contain original text.
 Pass `-PythonExecutable`, `-Export`, and `-Reviews` as above to preview saved exports
 from a separate code checkout.
 
@@ -1303,11 +1305,36 @@ per batch is checked, with untried stories first. Alternate dates are shown
 separately. Only an explicit recovered gap identifies restored paragraphs;
 a longer match window by itself does **not** establish that.
 
+### Reopen A Batch Offline
+
+To read a saved batch, use `serve -ContextReport` directly. To create a new
+Markdown draft from one or more reports, use the same exports, language,
+offset, limit and gap settings as before. This example rechecks the
+100-row batch above without downloading anything:
+
+```powershell
+$Private = 'C:\Private'
+$Result = .\scripts\stories.ps1 -Action context-preview -IncludeGaps -Limit 100 `
+  -ResumeReport "$Private\second.json" -Report "$Private\review.json" `
+  -ReadingCopy "$Private\stories-for-review.md" | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $null -eq $Result -or $Result.fetch_attempts -ne 0) {
+    throw 'Check the offline preview before continuing.'
+}
+$Result | Select-Object reading_copy, reading_copy_stories, recovered_gaps, status_counts
+.\scripts\stories.ps1 -Action serve -ContextReport $Result.report -OpenBrowser
+```
+
+`reading_copy_stories` counts verified candidates, not human approvals.
+`recovered_gaps` counts stories with restored gaps, not the number of
+paragraphs. Unresolved entries stay in the JSON report and Story Explorer.
+For the optional handoff comparison, use the filename `review.json` in
+each private review directory. Do not commit research files or decisions.
+
 For explicit human decisions, opt in with an existing private directory
 outside Git. The ordinary comparison stays read-only without this option.
 
 ```powershell
-.\scripts\stories.ps1 -Action serve -ContextReport 'C:\Private\second.json' `
+.\scripts\stories.ps1 -Action serve -ContextReport 'C:\Private\review.json' `
   -ApprovalDirectory 'C:\Private' -OpenBrowser
 ```
 
