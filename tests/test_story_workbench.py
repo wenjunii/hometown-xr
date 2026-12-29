@@ -187,8 +187,11 @@ def test_context_comparison_reads_short_export_and_rejects_writes(comparison):
         }
         for endpoint in ("review", "export"):
             with pytest.raises(HTTPError) as denied:
-                _json_request(f"{base}/api/{endpoint}", {"story_id": "short-excerpt", "decision": "selected"})
+                _json_request(f"{base}/api/{endpoint}", {
+                    "story_id": "short-excerpt", "decision": "selected", "notes": "x" * 32768,
+                })
             assert denied.value.code == 403
+            assert json.loads(denied.value.read()) == {"error": "context comparison is read-only"}
         with pytest.raises(HTTPError) as external:
             _json_request(f"{base}/api/status", headers={"Host": "outside.example.test"})
         assert external.value.code == 403
@@ -226,6 +229,25 @@ def test_context_comparison_rejects_duplicate_ids_and_nonlocal_binding(compariso
         load_context_report(report)
     with pytest.raises(ValueError, match="must bind to 127.0.0.1"):
         serve_story_workbench(host="0.0.0.0", context_report_path=report)
+
+
+def test_private_reading_copy_is_not_an_approval(comparison, tmp_path):
+    from context_approvals import write_reading_copy
+
+    export, _, reviews, report, _, _ = comparison
+    index = StoryReviewIndex(export, reviews, context_report_path=report)
+    path = tmp_path / "draft.md"
+    assert write_reading_copy(path, index) == 1
+    draft = path.read_text(encoding="utf-8")
+    assert "Not approved" in draft and "## Matches 7" in draft and "&lt;sign&gt;" in draft
+    assert "## Matches 1" not in draft and not (tmp_path / "context-decisions.jsonl").exists()
+    with pytest.raises(FileExistsError):
+        write_reading_copy(path, index)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: other")
+    with pytest.raises(ValueError, match="outside Git"):
+        write_reading_copy(checkout / "draft.md", index)
 
 
 def test_explicit_context_approvals_preserve_inputs_and_recheck_content(comparison, tmp_path):
@@ -268,6 +290,10 @@ def test_explicit_context_approvals_preserve_inputs_and_recheck_content(comparis
         assert recovered["match_numbers"] == [7]
         assert recovered["recovered_capture"] == payload["previews"][1]["capture"]
         assert "## Matches 7" in (folder / "recovered.md").read_text(encoding="utf-8")
+        assert (folder / "story-0001.txt").read_bytes() == "\n\n".join(source).encode()
+        collection = (folder / "collection.md").read_text(encoding="utf-8")
+        assert "story-0001.txt" in collection and "&lt;sign&gt;" in collection
+        assert "Approved story collection" in collection
         _json_request(endpoint, {**decision, "approved": False}, headers)
         with pytest.raises(HTTPError):
             _json_request(base + "/api/context-export", {}, headers)

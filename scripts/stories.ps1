@@ -9,6 +9,7 @@ with normal review and export writes disabled. ApprovalDirectory opts into
 separate private decisions and recovered exports. PythonExecutable can reuse
 an existing project environment from a code-only checkout. Relative review
 paths are resolved from the directory where you invoke this script.
+Save reports and reading copies in an existing private folder outside Git.
 .EXAMPLE
 .\scripts\stories.ps1 -Action quality -Language en -Issue insufficient_context -Limit 20
 
@@ -31,6 +32,17 @@ Compare saved and recovered excerpts locally without downloading or saving revie
 .\scripts\stories.ps1 -Action context-preview -IncludeGaps -Limit 100 -ResumeReport C:\Private\first.json -FetchLimit 5 -AlternateCaptures -Report C:\Private\second.json
 
 Resume checked rows and allow only other recorded dates of the identical URL.
+.EXAMPLE
+.\scripts\stories.ps1 -Action context-preview -IncludeGaps -Limit 100 -FullExport $Full -WarcDirectory $Warcs -Report C:\Private\review.json -ReadingCopy C:\Private\draft.md
+
+Check local primary captures offline and write an unapproved reading copy.
+Use a positive FetchLimit to allow missing ranges to be retrieved. Optional
+RetryRounds 1 or 2 adds bounded foreground retries for transient failures.
+.EXAMPLE
+.\scripts\stories.ps1 -Action context-preview -IncludeGaps -Limit 100 -ResumeReport $Previous -Report $NewReport -ReadingCopy $Draft
+
+Recheck a saved preview offline. Use the same story exports and queue options
+as the original run, and new filenames for both outputs.
 #>
 param(
     [ValidateSet(
@@ -85,8 +97,16 @@ param(
     [int]$FallbackLimit = 0,
 
     [string]$Report,
+    [ValidateNotNullOrEmpty()]
+    [string]$ReadingCopy,
 
     [string[]]$ResumeReport,
+    [ValidateNotNullOrEmpty()]
+    [string]$FullExport,
+    [ValidateNotNullOrEmpty()]
+    [string]$WarcDirectory,
+    [ValidateRange(0, 2)]
+    [int]$RetryRounds = 0,
     [switch]$IncludeGaps,
     [switch]$AlternateCaptures,
 
@@ -220,7 +240,8 @@ if ($Issue -and $Action -ne "quality") {
 if (
     ($PSBoundParameters.ContainsKey("FetchLimit") -or $FetchStoryId -or
         $PSBoundParameters.ContainsKey("FallbackLimit") -or $Report -or
-        $ResumeReport -or $IncludeGaps -or $AlternateCaptures) -and $Action -ne "context-preview"
+        $ResumeReport -or $IncludeGaps -or $AlternateCaptures -or $FullExport -or
+        $WarcDirectory -or $ReadingCopy -or $PSBoundParameters.ContainsKey("RetryRounds")) -and $Action -ne "context-preview"
 ) {
     throw "Fetch, fallback, report and recovery options require -Action context-preview."
 }
@@ -230,6 +251,18 @@ if ($Action -eq "context-preview") {
     }
     if ($FallbackLimit -gt $FetchLimit) {
         throw "FallbackLimit cannot exceed FetchLimit."
+    }
+    if ($RetryRounds -and -not $FetchLimit) {
+        throw "RetryRounds requires a positive FetchLimit."
+    }
+    if ($WarcDirectory -and -not $FullExport) {
+        throw "WarcDirectory requires FullExport."
+    }
+    if ($FullExport -and ($AlternateCaptures -or $FallbackLimit)) {
+        throw "FullExport checks primary WARC ranges only. Omit AlternateCaptures and FallbackLimit."
+    }
+    if ($ReadingCopy -and -not $Report) {
+        throw "ReadingCopy requires Report in the same private directory outside Git."
     }
 }
 if ($All -and ($Crawl -or $Source)) {
@@ -334,6 +367,9 @@ if ($ReadOnlyStoryAction) {
     if ($ShortExport) { $ShortExport = $Paths.GetUnresolvedProviderPathFromPSPath($ShortExport) }
     if ($Reviews) { $Reviews = $Paths.GetUnresolvedProviderPathFromPSPath($Reviews) }
     if ($Report) { $Report = $Paths.GetUnresolvedProviderPathFromPSPath($Report) }
+    if ($ReadingCopy) { $ReadingCopy = $Paths.GetUnresolvedProviderPathFromPSPath($ReadingCopy) }
+    if ($FullExport) { $FullExport = $Paths.GetUnresolvedProviderPathFromPSPath($FullExport) }
+    if ($WarcDirectory) { $WarcDirectory = $Paths.GetUnresolvedProviderPathFromPSPath($WarcDirectory) }
     if ($ContextReport) { $ContextReport = $Paths.GetUnresolvedProviderPathFromPSPath($ContextReport) }
     if ($ApprovalDirectory) { $ApprovalDirectory = $Paths.GetUnresolvedProviderPathFromPSPath($ApprovalDirectory) }
     $ResumeReport = @(foreach ($Previous in $ResumeReport) {
@@ -439,9 +475,13 @@ if ($Action -in @("quality", "context-preview")) {
         $Arguments += @("--fetch-limit", $FetchLimit, "--fallback-limit", $FallbackLimit)
         foreach ($StoryId in $FetchStoryId) { $Arguments += @("--fetch-story-id", $StoryId) }
         if ($Report) { $Arguments += @("--report", $Report) }
+        if ($ReadingCopy) { $Arguments += @("--reading-copy", $ReadingCopy) }
         foreach ($Previous in $ResumeReport) { $Arguments += @("--resume-report", $Previous) }
         if ($IncludeGaps) { $Arguments += "--include-gaps" }
         if ($AlternateCaptures) { $Arguments += "--alternate-captures" }
+        if ($FullExport) { $Arguments += @("--full-export", $FullExport) }
+        if ($WarcDirectory) { $Arguments += @("--warc-directory", $WarcDirectory) }
+        if ($RetryRounds) { $Arguments += @("--retry-rounds", $RetryRounds) }
     }
 }
 Push-Location $Root
@@ -455,8 +495,18 @@ try {
         [HometownXrStoryCtrlC]::Install($StopPath, $env:HOMETOWN_XR_STORY_RUN_TOKEN)
         $ForwarderInstalled = $true
     }
-    & $Python @Arguments
-    $ExitCode = $LASTEXITCODE
+    if ($Action -in @("quality", "context-preview")) {
+        $OutputReport = & $Python @Arguments | Out-String
+        $ExitCode = $LASTEXITCODE
+        if ($null -eq $ExitCode -or ($ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($OutputReport))) {
+            throw "No $Action report received."
+        }
+        if ($OutputReport) { $OutputReport.TrimEnd() }
+    }
+    else {
+        & $Python @Arguments
+        $ExitCode = $LASTEXITCODE
+    }
     if (
         $Action -in @("enrich", "full-recover") -and
         [HometownXrStoryCtrlC]::StopRequested -and

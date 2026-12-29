@@ -13,7 +13,10 @@ Verify a transferred code ZIP from a trusted copy of this script. The
 verification mode does not need Git and does not extract any files.
 All actions accept an explicit Python 3.10+ path to bypass automatic discovery.
 .EXAMPLE
-.\scripts\review-kit.ps1 -Action compare -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -Source $Production -ValidationCommit $GpuPin
+.\scripts\review-kit.ps1 -Action compare -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash -Source $Production -ValidationCommit $GpuPin -ReviewDirectory $Private -SnapshotReceipt $Receipt
+
+ReviewDirectory and SnapshotReceipt are optional offline checks. Inspect
+attention before switching PCs. Neither option verifies the live store.
 
 Compare local committed code, dependency manifests and the idle source's last
 checkpoint. This needs the Git checkout but not the USB or GPU environment.
@@ -29,6 +32,10 @@ param(
     [string]$ExpectedSha256,
     [string]$Source,
     [string]$ValidationCommit,
+    [ValidateNotNullOrEmpty()]
+    [string[]]$ReviewDirectory,
+    [ValidateNotNullOrEmpty()]
+    [string]$SnapshotReceipt,
     [string]$PythonExecutable
 )
 
@@ -38,8 +45,8 @@ if ($Action -eq "compare") {
         throw "Compare requires Source, ValidationCommit and ExpectedSha256, without RequireAncestor."
     }
 }
-elseif ($Source -or $ValidationCommit) {
-    throw "Source and ValidationCommit are valid only for compare."
+elseif ($Source -or $ValidationCommit -or $ReviewDirectory -or $SnapshotReceipt) {
+    throw "Source, ValidationCommit, ReviewDirectory and SnapshotReceipt are valid only for compare."
 }
 elseif ($Action -eq "verify") {
     if (-not $ExpectedSha256 -or $RequireAncestor.Count) {
@@ -75,6 +82,8 @@ $Arguments = @(
 if ($ExpectedSha256) { $Arguments += @("--expected-sha256", $ExpectedSha256) }
 if ($Action -eq "compare") {
     $Arguments += @("--source", $Source, "--validation-commit", $ValidationCommit)
+    foreach ($Directory in $ReviewDirectory) { $Arguments += @("--review-directory", $Directory) }
+    if ($SnapshotReceipt) { $Arguments += @("--snapshot-receipt", $SnapshotReceipt) }
 }
 foreach ($Ancestor in $RequireAncestor) {
     $Arguments += @("--require-ancestor", $Ancestor)

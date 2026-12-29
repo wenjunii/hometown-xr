@@ -105,6 +105,11 @@ _HTML = """<!doctype html>
           <section id="recovered" class="excerpt-panel" aria-labelledby="recoveredTitle" hidden>
             <h3 id="recoveredTitle">Recovered excerpt</h3>
             <p id="recoveredStatus" class="excerpt-meta" role="status"></p>
+            <div id="readingTools" hidden>
+              <button id="readWide" type="button" aria-pressed="false">Read full width</button>
+              <button id="jumpGap" type="button" hidden>First recovered paragraph</button>
+              <button id="jumpSeed" type="button">Jump to match</button>
+            </div>
             <button type="button" id="approveRecovery" class="primary" hidden>Approve excerpt</button>
             <p id="approvalStatus" role="status" hidden></p>
             <p id="recoveredBefore" class="omission" hidden></p>
@@ -158,6 +163,13 @@ main{height:calc(100vh - 148px);display:grid;grid-template-columns:370px minmax(
 .context-ok{color:var(--green);font-weight:700}.context-state{color:var(--amber);font-weight:700}.context-mode .row-meta{flex-wrap:wrap;overflow-wrap:anywhere}.context-mode .detail-head>div{min-width:0;overflow-wrap:anywhere}.context-mode .evidence p{overflow-wrap:anywhere}
 #export[hidden],#sourceLink[hidden],.review-panel[hidden]{display:none}
 #approveRecovery{margin-bottom:12px}#approvalStatus{color:var(--red);overflow-wrap:anywhere}
+#readingTools:not([hidden]){display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+#readingTools button{font-size:12px;padding:7px 10px;min-height:32px;white-space:normal}
+.comparing.reading{display:block}.reading .excerpt-panel:first-child{display:none}
+.comparing.reading #recovered{border:0;padding:0;max-width:72ch;margin:auto}
+.source-paragraph.restored{border-left:3px solid var(--green);padding-left:12px}
+.source-paragraph{scroll-margin-block:48px}
+.bridge-label{margin:16px 0 8px;font-size:12px;font-weight:700;color:var(--green)}
 .header-status{min-width:0;flex-wrap:wrap}#coverage{overflow-wrap:anywhere}
 @media(max-width:760px){.context-mode header{height:auto;flex-wrap:wrap;gap:8px}.context-mode .header-status{gap:8px;max-width:100%}.context-mode #coverage{white-space:normal;text-align:left}}
 @media(max-width:1080px){.comparing{grid-template-columns:1fr;gap:16px}.comparing .excerpt-panel+ .excerpt-panel{border-left:0;border-top:1px solid var(--line);padding:16px 0 0}}
@@ -203,6 +215,18 @@ function renderPassage(root,story,recovered=false){
       root.appendChild(omission);omissionIndex++;
     }
     const p=document.createElement("p");p.className="source-paragraph";
+    const position=paragraph.paragraph_index;
+    const gap=story.recovered_gaps?.find(g=>g.first<=position&&position<=g.last);
+    if(gap)p.classList.add("restored");
+    if(gap && gap.first===position){
+      const marker=document.createElement("div");marker.className="bridge-label";
+      marker.textContent=`Recovered paragraphs ${gap.first+1} to ${gap.last+1}`;
+      root.appendChild(marker);
+    }
+    if(story.section_breaks?.includes(position)){
+      const marker=document.createElement("div");marker.className="omission";
+      marker.textContent="Possible section boundary";root.appendChild(marker);
+    }
     const isSeed=["seed","seed_continuation"].includes(paragraph.role);
     if(isSeed||paragraph.role==="referenced_event"){
       p.classList.add(isSeed?"seed":"event");
@@ -218,6 +242,11 @@ function renderComparison(row){
   const preview=row.context_preview,story=row.story||{},excerpt=preview?.excerpt;
   renderPassage($("passage"),story);
   $("comparison").classList.toggle("comparing",Boolean(preview));
+  $("comparison").classList.remove("reading");
+  $("readingTools").hidden=!excerpt;
+  $("readWide").textContent="Read full width";
+  $("readWide").setAttribute("aria-pressed","false");
+  $("jumpGap").hidden=!excerpt?.recovered_gaps?.length;
   $("reviewPanel").hidden=Boolean(preview);
   ["savedTitle","savedSize","recovered"].forEach(id=>{$(id).hidden=!preview});
   if(!preview)return;
@@ -242,13 +271,31 @@ function renderComparison(row){
   const archive=preview.archive;
   $("recoveredStatus").textContent=`${excerptSize(excerpt)} | ${archive.kind==="wet_conversion"?"Recorded WET text":"Extracted WARC text"}`;
   if(preview.alternate)$("recoveredStatus").textContent+=" | Alternate capture: "+preview.capture.warc_date;
-  if(story.omissions?.length)$("recoveredStatus").textContent+=" | Separate window around the match";
+  if(excerpt.recovered_gaps?.length){
+    const count=excerpt.recovered_gaps.reduce((n,g)=>n+g.paragraphs,0);
+    $("recoveredStatus").textContent+=" | "+count+" omitted paragraphs recovered from the same capture";
+    if(excerpt.section_breaks.length)$("recoveredStatus").textContent+=" | Possible section breaks: "+excerpt.section_breaks.length;
+  }else if(story.omissions?.length)$("recoveredStatus").textContent+=" | Separate window around the match";
   for(const [id,boundary,index] of [["recoveredBefore",excerpt.boundary_before,excerpt.start_paragraph_index],["recoveredAfter",excerpt.boundary_after,excerpt.end_paragraph_index]]){
     const node=$(id);node.hidden=false;
     node.textContent=`Source paragraph ${index+1}${boundaryLabels[boundary]?` | ${boundaryLabels[boundary]}`:""}`;
   }
   $("archiveMetadata").append(metadata("Capture date",preview.capture.warc_date),metadata("Archive file",archive.filename),metadata("Payload SHA-256",archive.raw_payload_sha256));
+  $("archiveMetadata").append(metadata("Crawl",preview.capture.crawl_id),metadata("Excerpt SHA-256",preview.source_text_sha256));
+  if(archive.length)$("archiveMetadata").append(metadata("Archive bytes",archive.offset+" to "+(archive.offset+archive.length-1)));
 }
+$("readWide").onclick=()=>{
+  const wide=$("comparison").classList.toggle("reading");
+  $("readWide").textContent=wide?"Compare excerpts":"Read full width";
+  $("readWide").setAttribute("aria-pressed",String(wide));
+  $("recovered").scrollIntoView({block:"start"});
+};
+function jumpTo(selector){
+  const target=$("recoveredPassage").querySelector(selector);
+  if(target){target.tabIndex=-1;target.focus({preventScroll:true});target.scrollIntoView({block:"center"})}
+}
+$("jumpGap").onclick=()=>jumpTo(".restored");
+$("jumpSeed").onclick=()=>jumpTo(".seed");
 function renderDecision(){document.querySelectorAll("[data-decision]").forEach(button=>button.classList.toggle("active",button.dataset.decision===state.decision))}
 function renderQualityFlags(check){
   const list=$("qualityFlags"), issues=Object.entries(check?.issues||{});
@@ -303,6 +350,7 @@ loadStatus().then(()=>loadStories(true)).catch(error=>{$("coverage").textContent
 
 class _StoryWorkbenchHandler(BaseHTTPRequestHandler):
     server_version = "HometownXRStoryWorkbench/1"
+    max_request_bytes = 64 * 1024
 
     @property
     def index(self) -> StoryReviewIndex:
@@ -396,11 +444,21 @@ class _StoryWorkbenchHandler(BaseHTTPRequestHandler):
                 or self.headers.get("Origin") != f"http://{host}"
                 or self.headers.get_content_type() != "application/json"
             ):
+                # Closing with unread POST data can reset the socket on Windows
+                # before the client receives the 403. Discard, never parse it.
+                self.close_connection = True
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if 0 < length <= self.max_request_bytes:
+                        self.connection.settimeout(1)
+                        self.rfile.read(length)
+                except (ValueError, OSError):
+                    pass
                 self._error(ValueError("context comparison is read-only"), HTTPStatus.FORBIDDEN)
                 return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= length <= 64 * 1024:
+            if not 0 <= length <= self.max_request_bytes:
                 raise ValueError("request is too large")
             payload = json.loads(self.rfile.read(length) or b"{}")
             if self.index.read_only:

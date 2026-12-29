@@ -324,6 +324,18 @@ def test_verified_receipt_pins_import_and_contains_no_local_paths(project, publi
     assert receipt.read_bytes() == original
 
 
+def test_compare_receipt_identity_offline_is_not_snapshot_verification(project, published, tmp_path):
+    store, _ = published
+    receipt = tmp_path / "receipt.json"
+    transfer.prepare_handoff(project, store, snapshot_receipt=receipt)
+    store.rename(tmp_path / "offline")
+    result = transfer.compare_local_checkpoint(project, snapshot_receipt=receipt)
+    assert result["receipt_matches_local_identity"] and not result["snapshot_verified"]
+    receipt.write_text(json.dumps({**json.loads(receipt.read_bytes()), "snapshot_id": "0" * 32}))
+    assert not transfer.compare_local_checkpoint(project, snapshot_receipt=receipt)["receipt_matches_local_identity"]
+    assert not store.exists()
+
+
 def test_prepare_does_not_write_a_receipt_for_an_unavailable_store(project, published, tmp_path):
     store, _ = published
     store.rename(store.with_name("disconnected"))

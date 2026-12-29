@@ -111,6 +111,33 @@ def test_compare_marks_stale_code_and_locks_without_certifying_runtime(history, 
         review_kit.compare_review_kit(root, archive, old, "0" * 64, root, new)
 
 
+def test_handoff_flags_private_decisions_without_showing_them(history, tmp_path, monkeypatch):
+    import portable_transfer
+
+    root, old, new = history
+    archive = tmp_path / "review.zip"
+    kit = build_review_kit(root, old, archive)
+    directory = tmp_path / "private"
+    directory.mkdir()
+    (directory / "annotations.jsonl").write_text("sensitive research\n")
+    decision = {"kind": "context-decision-v1", "story_id": "private-id", "evidence_sha256": "b" * 64}
+    (directory / "context-decisions.jsonl").write_text(
+        "".join(json.dumps({**decision, "approved": value}) + "\n" for value in (True, False))
+    )
+    (root / "uncommitted.py").write_text("# changed\n")
+    monkeypatch.setattr(portable_transfer, "compare_local_checkpoint", lambda source: {
+        "code_matches_checkpoint": True, "data_matches_checkpoint": True,
+    })
+    result = review_kit.compare_review_kit(
+        root, archive, old, kit["sha256"], root, new, review_directories=(directory,),
+    )
+    assert not result["transfer_approved"]
+    assert {"review_zip_outdated", "uncommitted_code", "reconcile_private_reviews"} <= set(result["attention"])
+    assert result["private_reviews"][0]["withdrawn_records"] == 1
+    assert result["private_reviews"][0]["approved_records"] == 0
+    assert "private-id" not in json.dumps(result) and "sensitive research" not in json.dumps(result)
+
+
 def test_code_zip_does_not_overwrite_or_write_inside_checkout(history, tmp_path):
     root, _, commit = history
     existing = tmp_path / "review.zip"

@@ -848,7 +848,7 @@ def _checked_inventory(root: Path) -> dict:
     return files
 
 
-def compare_local_checkpoint(root: Path) -> dict:
+def compare_local_checkpoint(root: Path, *, snapshot_receipt: Path | None = None) -> dict:
     """Compare with the last local folder handoff, without opening the store."""
     root = root.resolve()
     path = root / CONFIG
@@ -866,7 +866,14 @@ def compare_local_checkpoint(root: Path) -> dict:
     elif same_code and previous.get("fingerprint"):
         # Older checkpoints only recorded a combined digest and a code digest.
         same_data = _digest(files) == previous["fingerprint"]
+    receipt_status = {}
+    if snapshot_receipt is not None:
+        receipt = _load_snapshot_receipt(snapshot_receipt)
+        receipt_status["receipt_matches_local_identity"] = configured and all(
+            previous.get(k) == receipt[k] for k in ("store_id", "snapshot_id", "required_precision")
+        )
     return {
+        **receipt_status,
         "local_snapshot_id": previous.get("snapshot_id") if configured else None,
         "data_sha256": data, "code_matches_checkpoint": same_code,
         "data_matches_checkpoint": same_data, "database_quick_check": "ok",
