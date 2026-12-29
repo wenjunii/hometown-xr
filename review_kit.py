@@ -301,9 +301,68 @@ def verify_review_kit(path: Path, commit: str, expected_sha256: str) -> dict:
     }
 
 
+def _private_review_status(directory: Path, source: Path) -> dict:
+    """Report counts only. A local decision is never evidence of transfer or approval here."""
+    directory = directory.resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError("expected a private review directory")
+    ledger = directory / "context-decisions.jsonl"
+    annotations = directory / "annotations.jsonl"
+    preview = directory / "review.json"
+    paths = [ledger, annotations, preview]
+    if not any(p.exists() for p in paths):
+        raise ValueError("review directory contains no recognized review files")
+
+    def metadata():
+        result = []
+        for path in paths:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError("unsafe review file")
+            if path.exists():
+                info = path.stat()
+                if info.st_size > 32 * 1024**2:
+                    raise ValueError("review file exceeds the 32 MiB limit")
+                result.append((info.st_size, info.st_mtime_ns))
+            else:
+                result.append(None)
+        return result
+
+    initial = metadata()
+    decisions = {}
+    if ledger.exists():
+        with ledger.open(encoding="utf-8") as handle:
+            for line in handle:
+                item = json.loads(line)
+                if (not isinstance(item, dict) or item.get("kind") != "context-decision-v1"
+                        or not isinstance(item.get("story_id"), str) or type(item.get("approved")) is not bool
+                        or not isinstance(item.get("evidence_sha256"), str)):
+                    raise ValueError("invalid local decision ledger")
+                decisions[item["story_id"], item["evidence_sha256"]] = item["approved"]
+    changed = None
+    if annotations.exists():
+        original = source / "data/evaluation/annotations.jsonl"
+        changed = not original.is_file() or original.read_bytes() != annotations.read_bytes()
+    candidates = None
+    if preview.exists():
+        report = json.loads(preview.read_bytes())
+        if (not isinstance(report, dict) or report.get("read_only") is not True
+                or report.get("generated_text") is not False or not isinstance(report.get("previews"), list)
+                or not all(isinstance(item, dict) for item in report["previews"])):
+            raise ValueError("invalid review.json")
+        candidates = sum(item.get("status") == "review_candidate" for item in report["previews"])
+    if initial != metadata():
+        raise ValueError("private reviews changed during comparison; stop writers and retry")
+    return {
+        "annotations_differ": changed, "review_candidates": candidates,
+        "approved_records": sum(decisions.values()), "withdrawn_records": len(decisions) - sum(decisions.values()),
+        "needs_reconciliation": bool(decisions or changed or candidates),
+    }
+
+
 def compare_review_kit(
     root: Path, archive: Path, commit: str, expected_sha256: str, source: Path,
     validation_commit: str,
+    *, review_directories: tuple[Path, ...] = (), snapshot_receipt: Path | None = None,
 ) -> dict:
     """Compare pinned code with local Git HEAD; do not authorize deployment or a transfer."""
     from portable_transfer import compare_local_checkpoint
@@ -325,13 +384,31 @@ def compare_review_kit(
             ],
         }
 
+    private = [_private_review_status(path, source) for path in review_directories]
+    production = (compare_local_checkpoint(source, snapshot_receipt=snapshot_receipt)
+                  if snapshot_receipt else compare_local_checkpoint(source))
+    changed_paths = set()
+    for args in (("diff", "--name-only", "-z", head), ("ls-files", "--others", "--exclude-standard", "-z")):
+        changed_paths.update(name for name in _git(root, *args).decode().split("\0") if name and _selected(name))
     result = {
         "action": "compare", "applied": False, "review_only": True,
         "local_committed_head": head, "kit": changes(pinned),
         "validation_reference": changes(historical),
         "archive_checksum_verified": True,
         "gpu_evidence_verified": False, "deployment_approved": False,
-        "production": compare_local_checkpoint(source),
+        "production": production, "uncommitted_code_files": len(changed_paths),
+        "private_reviews": private, "transfer_approved": False,
+        "attention": [reason for reason, needed in (
+            ("review_zip_outdated", pinned != head),
+            ("uncommitted_code", bool(changed_paths)),
+            ("validation_pin_differs", historical != head),
+            ("production_code_changed_or_unknown", production.get("code_matches_checkpoint") is not True),
+            ("production_data_changed_or_unknown", production.get("data_matches_checkpoint") is not True),
+            ("snapshot_receipt_mismatch", production.get("receipt_matches_local_identity") is False),
+            ("private_reviews_not_checked", not private),
+            ("reconcile_private_reviews", any(p["needs_reconciliation"] for p in private)),
+            ("full_store_check_required", True),
+        ) if needed],
     }
     if _git(root, "rev-parse", "--verify", "HEAD").decode().strip() != head:
         raise ValueError("local commit changed during comparison")
@@ -343,20 +420,25 @@ def main() -> None:
     parser.add_argument("--action", choices=("build", "verify", "compare"), default="build")
     parser.add_argument("--source", type=Path, help="Idle production project to compare with its local checkpoint")
     parser.add_argument("--validation-commit", help="Historical GPU evidence commit (not a deployment approval)")
+    parser.add_argument("--review-directory", type=Path, action="append", default=[])
+    parser.add_argument("--snapshot-receipt", type=Path, help="compare local snapshot identity only")
     parser.add_argument("--commit", required=True, help="Full expected Git commit ID")
     parser.add_argument("--archive", required=True, type=Path, help="Review ZIP path")
     parser.add_argument("--require-ancestor", action="append", default=[])
     parser.add_argument("--expected-sha256", help="Trusted code ZIP checksum for verification")
     args = parser.parse_args()
     try:
-        if args.action != "compare" and (args.source or args.validation_commit):
-            parser.error("--source and --validation-commit require compare")
+        if args.action != "compare" and (
+            args.source or args.validation_commit or args.review_directory or args.snapshot_receipt
+        ):
+            parser.error("source, validation commit, private reviews and snapshot receipt require compare")
         if args.action == "compare":
             if not (args.source and args.validation_commit and args.expected_sha256) or args.require_ancestor:
                 parser.error("compare needs --source, --validation-commit, --expected-sha256 and no --require-ancestor")
             report = compare_review_kit(
                 Path(__file__).resolve().parent, args.archive, args.commit, args.expected_sha256,
                 args.source, args.validation_commit,
+                review_directories=tuple(args.review_directory), snapshot_receipt=args.snapshot_receipt,
             )
         elif args.action == "verify":
             if args.expected_sha256 is None or args.require_ancestor:

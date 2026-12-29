@@ -1141,9 +1141,13 @@ def main() -> None:
         "--fallback-limit", type=int, default=0, help="recorded WET scans after unavailable captures (0-2)"
     )
     context_preview.add_argument("--report", type=Path, help="new private JSON report path")
+    context_preview.add_argument("--reading-copy", type=Path, help="new private Markdown draft beside the report")
     context_preview.add_argument("--resume-report", type=Path, action="append", default=[])
     context_preview.add_argument("--include-gaps", action="store_true", help="also check non-contiguous stories")
     context_preview.add_argument("--alternate-captures", action="store_true", help="allow recorded same-URL duplicates")
+    context_preview.add_argument("--full-export", type=Path, help="use only exact primary ranges from stories_full.jsonl.gz")
+    context_preview.add_argument("--warc-directory", type=Path, help="read local WARC files before fetching ranges")
+    context_preview.add_argument("--retry-rounds", type=int, default=0, choices=(0, 1, 2))
     stories_subparsers.add_parser(
         "verify",
         help="build and verify the story-fragment integrity catalog",
@@ -1653,11 +1657,21 @@ def main() -> None:
         print(json.dumps(result, indent=2))
     elif args.command == "stories" and args.stories_command == "context-preview":
         from story_context_preview import build_context_preview
+        from story_context_review import MAX_REPORT_BYTES
         from story_review import DEFAULT_STORY_EXPORT, DEFAULT_STORY_REVIEWS
 
         if args.report and (args.report.exists() or not args.report.parent.is_dir()):
             parser.error("--report requires a new file in an existing directory")
+        if args.reading_copy:
+            from context_approvals import private_directory
+
+            folder = args.reading_copy.parent.resolve()
+            if (not args.report or args.report.parent.resolve() != folder or args.reading_copy.exists()
+                    or args.reading_copy.suffix.lower() != ".md" or args.reading_copy.resolve() == args.report.resolve()):
+                parser.error("--reading-copy needs a new .md beside --report in a private folder outside Git")
         try:
+            if args.reading_copy:
+                private_directory(folder)
             result = build_context_preview(
                 args.export or DEFAULT_STORY_EXPORT,
                 short_export_path=args.short_export,
@@ -1671,11 +1685,23 @@ def main() -> None:
                 resume_reports=tuple(args.resume_report),
                 include_gaps=args.include_gaps,
                 alternate_captures=args.alternate_captures,
+                full_export=args.full_export, warc_directory=args.warc_directory, retry_rounds=args.retry_rounds,
             )
             if args.report:
-                with args.report.open("x", encoding="utf-8") as handle:
-                    json.dump(result, handle, ensure_ascii=False, indent=2)
-                    handle.write("\n")
+                content = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode()
+                if len(content) > MAX_REPORT_BYTES:
+                    raise ValueError("preview exceeds 4 MiB; use a smaller page")
+                with args.report.open("xb") as handle:
+                    handle.write(content)
+                if args.reading_copy:
+                    from context_approvals import write_reading_copy
+                    from story_review import StoryReviewIndex
+
+                    index = StoryReviewIndex(
+                        args.export or DEFAULT_STORY_EXPORT, args.reviews or DEFAULT_STORY_REVIEWS,
+                        short_export_path=args.short_export, context_report_path=args.report,
+                    )
+                    result["reading_copy_stories"] = write_reading_copy(args.reading_copy, index)
                 result = {
                     **{key: value for key, value in result.items() if key != "previews"},
                     "report": str(args.report),

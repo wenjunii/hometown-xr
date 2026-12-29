@@ -178,7 +178,10 @@ def build_quality_review_report(
                 "semantic_score": seed.get("semantic_score"),
                 "accepted_match_paragraph": seed.get("paragraph", ""),
                 "capture": {name: row.get(name) for name in CAPTURE_FIELDS},
-                **({"captures": recorded_captures(row)} if include_captures else {}),
+                **({
+                    "captures": recorded_captures(row),
+                    "saved_paragraphs": (row.get("story") or {}).get("paragraphs", []),
+                } if include_captures else {}),
                 "decision": decision,
                 **check,
             }
@@ -376,6 +379,7 @@ class StoryReviewIndex:
                     str((row.get("seed") or {}).get("concept_match", "")),
                     " ".join((row.get("seed") or {}).get("matched_keywords") or []),
                     _story_text(row),
+                    *(p["text"] for p in self.context_previews.get(story_id, {}).get("excerpt", {}).get("paragraphs", [])),
                 )
             ).casefold()
             for story_id, row in self.by_id.items()
@@ -479,6 +483,7 @@ class StoryReviewIndex:
             summary = {**_summary(row, review), "quality_issues": issues}
             if self.read_only:
                 summary["context_status"] = self.context_previews[story_id]["status"]
+                summary["gap_recovered"] = bool(self.context_previews[story_id].get("excerpt", {}).get("recovered_gaps"))
             rows.append(summary)
         if sort == "quality":
             rows.sort(
@@ -516,6 +521,7 @@ class StoryReviewIndex:
             rows.sort(
                 key=lambda row: (
                     row.get("context_status") != "review_candidate" if self.read_only else False,
+                    not row.get("gap_recovered"),
                     row["match_numbers"] or [10**12],
                     row["story_id"],
                 )

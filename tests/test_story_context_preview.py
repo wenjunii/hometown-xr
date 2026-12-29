@@ -1,3 +1,5 @@
+import gzip
+import hashlib
 import io
 import json
 
@@ -7,6 +9,7 @@ from warcio.statusandheaders import StatusAndHeaders
 from warcio.warcwriter import WARCWriter
 
 import story_context_preview as preview
+from story_context_review import context_for_story
 
 CAPTURE = {
     "crawl_id": "CC-MAIN-2020-10",
@@ -294,6 +297,122 @@ def _queued_row(story_id):
         "accepted_match_paragraph": SEED, "contiguous_paragraphs": 1,
         "contiguous_characters": len(SEED), "contiguous_sentences": 1,
     }
+
+
+def test_same_capture_bridge_rechecks_every_anchor_and_keeps_source_text():
+    paragraphs = [BEFORE, *[f"  Paragraph {i}. " for i in range(34)], SEED, AFTER]
+    saved = [
+        {"paragraph_index": 90 + i, "text": paragraphs[i], "role": role}
+        for i, role in ((0, "referenced_event"), (35, "seed"), (36, "context_after"))
+    ]
+    quality = _queued_row("one")
+    row = {**quality, "saved_paragraphs": saved}
+    archive = {"kind": "wet_conversion", "filename": CAPTURE["source_file"],
+               "timestamp": "20200301120000", "raw_payload_sha256": "0" * 64}
+    document = {"paragraphs": paragraphs, "archive": archive}
+    candidate = preview.preview_window(row, document, recover_gaps=True)
+    assert candidate["gap_recovery"]
+    assert candidate["proposed_excerpt"]["text"] == "\n\n".join(paragraphs)
+    baseline = {key: quality[key] for key in preview.BASELINE_FIELDS}
+    item = {**candidate, "accepted_match_paragraph": SEED, "before": baseline, "capture": CAPTURE}
+    source = {**CAPTURE, "story": {"paragraphs": saved}, "seed": {"paragraph": SEED}}
+    result = context_for_story(item, source, quality)
+    assert result["excerpt"]["recovered_gaps"] == [{"first": 1, "last": 34, "paragraphs": 34}]
+    assert not preview.preview_window(row, document).get("gap_recovery")
+    other = {**CAPTURE, "warc_date": "2020-03-02T12:00:00Z"}
+    alternate = {**item, "checked_capture": other, "archive": {**archive, "timestamp": "20200302120000"}}
+    assert context_for_story(alternate, {**source, "captures": [other]}, quality)["status"] == "invalid_excerpt"
+    saved[0]["text"] = "A different source paragraph."
+    assert context_for_story(item, source, quality)["status"] == "invalid_excerpt"
+    assert not preview.preview_window(row, document, recover_gaps=True).get("gap_recovery")
+
+
+def test_preview_stops_at_comments_without_rewriting_source():
+    assert preview.expand_story_window(
+        [SEED, "Part of me still lives in the house on that street."], 0, review_boundaries=True,
+    ).payload["boundary_after"] != "structural_boundary"
+    result = preview.preview_window(_queued_row("one"), {
+        "paragraphs": [BEFORE, SEED, AFTER, "leave a reply", "I disagree."], "archive": {},
+    })
+    assert result["proposed_excerpt"]["boundary_after"] == "structural_boundary"
+    assert result["proposed_excerpt"]["paragraph_count"] == 3
+
+
+def test_local_archive_without_index_or_network(tmp_path, monkeypatch):
+    row = _queued_row("one")
+    monkeypatch.setattr(preview, "build_quality_review_report", lambda *a, **k: {"queue": [row], "queue_total": 1})
+    data, original = _archive_response()
+    response = _Response(data, 206, {"Content-Range": f"bytes 100-{99 + len(data)}/99999"})
+    session = _Session([_index_response(_index_row(len(data))), response])
+    digest = preview.fetch_exact_document(session, CAPTURE)["archive"]["raw_payload_sha256"]
+    normalized = "Not a verbatim source."
+    item = {
+        **CAPTURE, "bounded_story_id": "one", "indexed_capture": _index_row(len(data)),
+        "document": {"text": normalized, "text_sha256": hashlib.sha256(normalized.encode()).hexdigest(),
+                     "raw_payload_sha256": digest},
+    }
+    full = tmp_path / "stories_full.jsonl.gz"
+
+    def publish():
+        full.write_bytes(gzip.compress(json.dumps(item).encode()))
+
+    publish()
+    monkeypatch.setattr(preview, "_bounded_get", lambda *a, **k: pytest.fail("unexpected archive request"))
+    report = preview.build_context_preview(full_export=full)
+    assert report["local_references"] == 1 and report["unattempted"] == 1
+    assert normalized not in json.dumps(report)
+    (tmp_path / "document.warc.gz").write_bytes(b" " * 100 + data)
+    result = preview.build_context_preview(full_export=full, warc_directory=tmp_path, fetch_limit=1)
+    assert result["local_files_checked"] == 1 and result["fetch_attempts"] == 0
+    assert result["previews"][0]["archive"]["raw_payload_sha256"] == digest
+    assert result["status_counts"] == {"still_short": 1}
+    item["document"]["raw_payload_sha256"] = "0" * 64
+    publish()
+    assert preview.build_context_preview(full_export=full, warc_directory=tmp_path)["status_counts"] == {
+        "archive_unavailable": 1
+    }
+    item["indexed_capture"]["timestamp"] = "20200301120001"
+    publish()
+    assert preview.build_context_preview(full_export=full)["local_references"] == 0
+    item["indexed_capture"]["timestamp"] = "20200301120000"
+    item["document"]["text"] = original
+    publish()
+    with pytest.raises(ValueError, match="integrity"):
+        preview.build_context_preview(full_export=full)
+
+
+def test_scheduled_retries_are_bounded_and_stop_on_throttling(monkeypatch):
+    rows = [_queued_row("first"), _queued_row("next")]
+    monkeypatch.setattr(preview, "build_quality_review_report", lambda *a, **k: {"queue": rows, "queue_total": 2})
+    waits = []
+    monkeypatch.setattr(preview, "sleep", waits.append)
+    errors = iter([requests.ReadTimeout(), requests.ReadTimeout(), requests.HTTPError(response=_Response(b"", 429))])
+
+    def failed(*args):
+        raise next(errors)
+
+    monkeypatch.setattr(preview, "fetch_exact_document", failed)
+    with pytest.raises(ValueError, match="positive fetch"):
+        preview.build_context_preview(retry_rounds=1)
+    report = preview.build_context_preview(fetch_limit=2, retry_rounds=2)
+    assert waits == [5, 15] and report["scheduled_retries"] == 2
+    assert report["throttled"] and report["fetch_attempts"] == 1 and report["unattempted"] == 1
+
+
+def test_fallback_throttling_also_pauses_the_batch(monkeypatch):
+    rows = [_queued_row("first"), _queued_row("next")]
+    monkeypatch.setattr(preview, "build_quality_review_report", lambda *a, **k: {"queue": rows, "queue_total": 2})
+
+    def missing(*args):
+        raise LookupError
+
+    def throttled(*args):
+        raise requests.HTTPError(response=_Response(b"", 429))
+
+    monkeypatch.setattr(preview, "fetch_exact_document", missing)
+    monkeypatch.setattr(preview, "fetch_recorded_wet_document", throttled)
+    report = preview.build_context_preview(fetch_limit=2, fallback_limit=1)
+    assert report["throttled"] and report["fetch_attempts"] == 1 and report["unattempted"] == 1
 
 
 def test_preview_offline_default_only_plans_the_short_context_queue(monkeypatch):

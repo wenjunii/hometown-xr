@@ -212,10 +212,21 @@ the local committed `HEAD` and the commit recorded in the GPU evidence:
 This verifies the ZIP checksum, lists changed dependency manifests, and
 compares the source's portable code and research data to its last local
 checkpoint. A different commit means the kit or evidence is **not pinned
-to this revision**. No remote branch, uncommitted changes in the code
-checkout, GPU bundles or USB contents are checked. See
-[local handoffs](LOCAL_HANDOFF.md#prepare-without-transferring) for the
-separate snapshot verification.
+to this revision**. The `attention` list also flags uncommitted changes in
+the review kit's file set. Optional compare arguments:
+
+- `-ReviewDirectory @('C:\Private\earlier','C:\Private\current')` checks
+  `review.json` candidate counts, the last decision for each story/evidence
+  pair in `context-decisions.jsonl`, and whether `annotations.jsonl` differs
+  from production. The results follow argument order, without printing text.
+  A ledger count does not verify that an approval still applies.
+- `-SnapshotReceipt 'C:\Private\snapshot-receipt.json'` compares the recorded
+  store, snapshot and precision identifiers against the local checkpoint.
+
+This does not contact GitHub, inspect the actual GPU bundles, transfer private
+reviews, or read the USB store. A matching receipt cannot prove the store is
+intact or up to date. The [separate store check](LOCAL_HANDOFF.md#prepare-without-transferring)
+is still required.
 
 ## Local-First Quick Start
 
@@ -1170,14 +1181,17 @@ Open a saved private report in Story Explorer without fetching again:
 .\scripts\stories.ps1 -Action serve -ContextReport 'C:\Private\hometown-context-preview.json' -OpenBrowser
 ```
 
-Recovered candidates appear first. Compare the saved and recovered source
+Recovered gaps appear first, followed by other candidates. Compare the saved and recovered source
 paragraphs, with the accepted passage highlighted and the exact capture date
 and archive type shown. The view keeps failed and unchecked attempts visible;
 if a report no longer matches the local story or its recovered text fails the
 integrity checks, that excerpt is not displayed. The sibling short export is
 included when present. From a separate code checkout, use `-PythonExecutable`,
 `-Export`, and optionally `-ShortExport` and `-Reviews` to read the same files
-used for the report. For example, run this from the updated code checkout and
+used for the report. **Read full width** switches to the recovered text;
+**Compare excerpts** restores the saved version alongside it. Jump to the
+match or the first recovered paragraph. Search includes recovered text.
+For example, run this from the updated code checkout and
 substitute paths on the current PC:
 
 ```powershell
@@ -1198,8 +1212,11 @@ Comparison mode is localhost-only. It never downloads files, restores story
 packs or changes saved stories. Without `-ApprovalDirectory` it is read-only.
 Stop the server with Ctrl+C. Keep reports and research data off GitHub.
 
-Transient index or range errors get at most one retry within the existing
-request budget. To retry only specific unresolved stories, pass their IDs
+Transient index or range errors get at most one quick retry within the existing
+request budget. With a positive `-FetchLimit`, optional `-RetryRounds 1` or
+`2` allows additional foreground attempts after 5 and 15 seconds for transient
+failures. A 429 or outstanding Retry-After pauses remaining remote work.
+No background job is installed. To retry only specific unresolved stories, pass their IDs
 from a private report with `-FetchStoryId`. Those IDs must still be in the
 selected queue page and fit `-FetchLimit`. Reuse the exports, language, offset,
 and limit from the previous preview. For a 35-row preview:
@@ -1224,6 +1241,41 @@ same URL and capture time, and still meet the full-passage and contiguous
 window checks above. No additional data download is attempted in a default
 offline preview.
 
+### Recover Original Gaps
+
+Start with a local `stories_full.jsonl.gz` if available. Its normalized text is
+**not** the source for a reading copy. It supplies a checked archive location
+and payload hash for the exact primary capture. In an existing private folder
+outside Git, use new output filenames for every run:
+
+```powershell
+$Exact = @{
+    Action = 'context-preview'; IncludeGaps = $true; Limit = 100
+    FullExport = '.\data\full_exports\2013-12\stories_full.jsonl.gz'
+}
+.\scripts\stories.ps1 @Exact -Report 'C:\Private\locations.json'
+# Optional offline extraction from original .warc.gz files stored by filename:
+.\scripts\stories.ps1 @Exact -WarcDirectory 'C:\Private\warcs' -Report 'C:\Private\offline.json'
+# Or explicitly request up to four matching archive ranges:
+.\scripts\stories.ps1 @Exact -FetchLimit 4 -Report 'C:\Private\review.json' `
+  -ReadingCopy 'C:\Private\stories-for-review.md'
+```
+
+`-FullExport` skips unmatched references, bypasses index lookup and disallows
+alternate dates and WET fallback. Local files take priority; a corrupt local
+file is not silently replaced by a download. `-ReadingCopy` requires a new
+`.md` beside `-Report`. It contains only rechecked candidates and is **not**
+an approval or a change to the production exports.
+
+With `-IncludeGaps`, a recovered gap requires one unique accepted passage
+in the primary capture and **all** saved paragraphs aligned at their original
+distances after normalization. The output uses whole extracted paragraphs,
+in order, including the intervening text (at most 80 paragraphs and 48,000
+characters total). Possible section breaks are flagged for review. Otherwise
+the usual short window may still be offered. It stops at likely headings,
+embedded documents, comment sections and sign-offs. These rules apply to
+previews only; no LLM rewrites text or changes the acceptance filters.
+
 ### Resume Recovery And Review
 
 To include every gap, even a single omitted paragraph, add `-IncludeGaps`.
@@ -1240,14 +1292,16 @@ $Batch = @{ Action = 'context-preview'; IncludeGaps = $true; Limit = 100 }
 ```
 
 Without `-FetchLimit`, no requests are made. A batch checks at most ten
-stories. `-ResumeReport` accepts one or more earlier reports, oldest first.
+stories remotely. `-ResumeReport` accepts one or more earlier reports in
+priority order: the first verified candidate for each story wins. Put a new
+same-capture gap report before older alternate-date reports.
 It keeps verified candidates, skips attempted captures and refuses stale or
 off-page checked stories. Use `-FetchStoryId` to deliberately retry unresolved
 IDs. Only `-AlternateCaptures` permits a different date: the same story must
 already list that exact URL and capture in the export. One capture per story
 per batch is checked, with untried stories first. Alternate dates are shown
-separately. A longer contiguous window around the accepted match does **not**
-mean an earlier gap has been reconstructed.
+separately. Only an explicit recovered gap identifies restored paragraphs;
+a longer match window by itself does **not** establish that.
 
 For explicit human decisions, opt in with an existing private directory
 outside Git. The ordinary comparison stays read-only without this option.
@@ -1261,6 +1315,10 @@ outside Git. The ordinary comparison stays read-only without this option.
 `context-decisions.jsonl`. **Export approved** creates a new timestamped
 directory with `recovered.md` and `recovered.jsonl`. The latter preserves raw
 paragraphs, both capture identities, original match numbers and text hashes.
+For XR or podcast preparation, `collection.md` links to one UTF-8 plain text
+file per approved excerpt (`story-0001.txt`, etc.), with no labels or markup.
+The text files match the recorded source text hashes. Earlier exports remain
+separate after a withdrawal; export again for the current selection.
 Approval is tied to the displayed evidence. Changed inputs require reopening
 the comparison. These decisions never replace stories, edit normal reviews,
 or count toward filter evaluation. Keep reports and approvals off GitHub.

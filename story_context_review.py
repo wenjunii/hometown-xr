@@ -9,12 +9,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import PASSAGE_MAX_CHARS, PASSAGE_MAX_PARAGRAPHS
+from story_context import narrative_boundary
 from text_normalization import normalize_extracted_text
 
 CAPTURE_FIELDS = ("crawl_id", "source_file", "url", "warc_date")
 BASELINE_FIELDS = ("contiguous_paragraphs", "contiguous_characters", "contiguous_sentences")
 REPORT_STATUSES = {"review_candidate", "not_fetched", "archive_unavailable", "seed_not_verified", "still_short"}
 MAX_REPORT_BYTES = 4 * 1024**2
+MAX_BRIDGE_PARAGRAPHS = 80
+MAX_BRIDGE_CHARS = 48_000
 BOUNDARIES = ("context_limit", "character_limit", "structural_boundary", "document_start", "document_end")
 
 
@@ -101,7 +104,30 @@ def _archive_details(archive: object, row: dict) -> dict | None:
     }
 
 
-def _matched_excerpt(excerpt: object, accepted: str) -> dict | None:
+def aligned_gaps(saved: list[dict], source: list[str], seed: int) -> dict | None:
+    """Require every saved anchor at its original distance from the unique seed."""
+    indices = [p.get("paragraph_index") for p in saved]
+    seeds = [i for i, p in enumerate(saved) if p.get("role") == "seed"]
+    if len(seeds) != 1 or any(type(i) is not int or i < 0 for i in indices):
+        return None
+    positions = [seed + i - indices[seeds[0]] for i in indices]
+    if not 0 <= positions[0] <= positions[-1] < len(source):
+        return None
+    if any(a >= b for a, b in zip(positions, positions[1:])):
+        return None
+    if positions[-1] - positions[0] >= MAX_BRIDGE_PARAGRAPHS:
+        return None
+    spans = [[a + 1, b - 1] for a, b in zip(positions, positions[1:]) if b > a + 1]
+    if not spans:
+        return None
+    for p, i in zip(saved, positions):
+        anchor = " ".join(normalize_extracted_text(p.get("text", "")).split())
+        if not anchor or anchor != " ".join(normalize_extracted_text(source[i]).split()):
+            return None
+    return {"first": positions[0], "last": positions[-1], "spans": spans}
+
+
+def _matched_excerpt(excerpt: object, accepted: str, *, bridge: bool = False) -> dict | None:
     if not isinstance(excerpt, dict) or excerpt.get("omissions") != []:
         return None
     rows = excerpt.get("paragraphs")
@@ -109,7 +135,9 @@ def _matched_excerpt(excerpt: object, accepted: str) -> dict | None:
     seed_first = excerpt.get("seed_paragraph_index")
     seed_last = excerpt.get("seed_end_paragraph_index", seed_first)
     if (
-        not isinstance(rows, list) or not 2 <= len(rows) <= PASSAGE_MAX_PARAGRAPHS
+        not isinstance(rows, list) or not 2 <= len(rows) <= (
+            MAX_BRIDGE_PARAGRAPHS if bridge else PASSAGE_MAX_PARAGRAPHS
+        )
         or any(type(index) is not int for index in (first, seed_first, seed_last))
         or not 0 <= first <= seed_first <= seed_last < first + len(rows)
     ):
@@ -134,7 +162,7 @@ def _matched_excerpt(excerpt: object, accepted: str) -> dict | None:
         paragraphs.append({"paragraph_index": index, "role": role, "text": text})
     text = "\n\n".join(row["text"] for row in paragraphs)
     if (
-        len(text) > PASSAGE_MAX_CHARS or excerpt.get("text") != text
+        len(text) > (MAX_BRIDGE_CHARS if bridge else PASSAGE_MAX_CHARS) or excerpt.get("text") != text
         or excerpt.get("source_text_sha256") != _sha256(text)
     ):
         return None
@@ -179,9 +207,27 @@ def context_for_story(preview: dict, row: dict, quality: dict) -> dict:
             result["matching_occurrences"] = occurrences
         return result
     archive = _archive_details(preview.get("archive"), checked)
-    excerpt = _matched_excerpt(preview.get("proposed_excerpt"), accepted)
+    bridge = preview.get("gap_recovery") is True
+    excerpt = _matched_excerpt(preview.get("proposed_excerpt"), accepted, bridge=bridge)
     if archive is None or excerpt is None:
         return {"status": "invalid_excerpt"}
+    if bridge:
+        if checked != captures[0]:
+            return {"status": "invalid_excerpt"}
+        paragraphs = excerpt["paragraphs"]
+        source = [p["text"] for p in paragraphs]
+        seed = next(i for i, p in enumerate(paragraphs) if p["role"] == "seed")
+        gap = aligned_gaps((row.get("story") or {}).get("paragraphs", []), source, seed)
+        if not gap or gap["first"] != 0 or gap["last"] != len(source) - 1:
+            return {"status": "invalid_excerpt"}
+        start = excerpt["start_paragraph_index"]
+        excerpt["recovered_gaps"] = [
+            {"first": start + a, "last": start + b, "paragraphs": b - a + 1}
+            for a, b in gap["spans"]
+        ]
+        excerpt["section_breaks"] = [
+            start + i for i, text in enumerate(source) if narrative_boundary(text)
+        ]
     return {
         "status": status, "archive": archive, "excerpt": excerpt,
         "capture": checked, "alternate": checked != captures[0],

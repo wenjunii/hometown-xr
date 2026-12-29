@@ -213,6 +213,19 @@ def _source_segments(indices: list[int], seed_index: int) -> tuple[list[dict], l
     return segment_rows, omissions
 
 
+_REVIEW_FENCE = re.compile(
+    r"^(?:comments?(?:\s*\(\d+\))?|leave a (?:reply|comment)|related (?:posts|articles)|"
+    r"about the author|share this(?: post)?|posted by\b.{0,90}|(?:chapter|part|section)\s+(?:\d+|[ivxlcdm]+)"
+    r"(?:[.:\s-].{0,80})?|the end|yours (?:truly|sincerely)|sincerely)[.!,:]?$",
+    re.IGNORECASE,
+)
+
+
+def narrative_boundary(text: str) -> bool:
+    return bool(_looks_like_heading(text) or _starts_embedded_document(text)
+                or _REVIEW_FENCE.fullmatch(text.strip()))
+
+
 def _collect_context(
     paragraphs: list[str],
     seed_index: int,
@@ -220,12 +233,14 @@ def _collect_context(
     limit: int,
     selected_chars: int,
     max_chars: int,
+    review_boundaries: bool = False,
 ) -> tuple[list[int], str, int]:
     indices = []
     current = seed_index + direction
+    is_boundary = narrative_boundary if review_boundaries else _looks_like_heading
     while len(indices) < limit and 0 <= current < len(paragraphs):
         text = paragraphs[current]
-        if _looks_like_heading(text):
+        if is_boundary(text):
             return indices, "structural_boundary", selected_chars
         added = len(text) + 2
         if selected_chars + added > max_chars:
@@ -253,6 +268,7 @@ def expand_story_window(
     max_chars: int = PASSAGE_MAX_CHARS,
     include_linked_context: bool = True,
     seed_end_index: int | None = None,
+    review_boundaries: bool = False,
 ) -> StoryWindow:
     """Build a deterministic story window without reclassifying context."""
     if not 0 <= seed_index < len(paragraphs):
@@ -280,6 +296,7 @@ def expand_story_window(
         before_limit,
         len(seed),
         max_chars,
+        review_boundaries,
     )
     remaining = max_paragraphs - len(seed_indices) - len(before_indices)
     after_limit = min(after, remaining)
@@ -290,6 +307,7 @@ def expand_story_window(
         after_limit,
         selected_chars,
         max_chars,
+        review_boundaries,
     )
     if (
         after_reason == "structural_boundary"

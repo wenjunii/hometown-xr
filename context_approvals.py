@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,16 +41,67 @@ def _record(row: dict, preview: dict) -> dict:
     }
 
 
+def _markdown_text(value: str) -> str:
+    # Archive text must not embed images, links or markup in the reading copy.
+    return re.sub(r"([\\`*_\[\]#~|])", r"\\\1", html.escape(value, quote=False))
+
+
+def _collection(rows: list[dict], *, approved: bool) -> str:
+    title = "Approved story collection" if approved else "Private reading copy | Not approved"
+    lines = ["# " + title, ""]
+    for number, row in enumerate(rows, 1):
+        story = row["story"]
+        capture = row["recovered_capture"]
+        matches = ", ".join(map(str, row["match_numbers"]))
+        gaps = story.get("recovered_gaps", [])
+        if gaps:
+            note = f"Same capture, {sum(g['paragraphs'] for g in gaps)} omitted paragraphs recovered"
+        elif row["alternate_capture"]:
+            note = "Alternate capture, separate excerpt"
+        else:
+            note = "Contiguous excerpt around the accepted match"
+        lines.extend([
+            f"## Matches {matches}", "",
+            f"{note} | {capture['warc_date']} | {row['language']}", "",
+            f"Source: {_markdown_text(capture['url'])}", "",
+        ])
+        if approved:
+            lines.extend([f"[Plain text](story-{number:04d}.txt)", ""])
+        for paragraph in story["paragraphs"]:
+            value = _markdown_text(paragraph["text"])
+            lines.extend([*(f"> {line}" for line in value.splitlines()), ""])
+        lines.extend([f"Source text SHA-256: `{story['source_text_sha256']}`", ""])
+    return "\n".join(lines)
+
+
+def private_directory(directory: Path) -> Path:
+    resolved = directory.resolve()
+    if not resolved.is_dir() or any(
+        (p / ".git").is_file() or (p / ".git" / "HEAD").is_file()
+        for p in (resolved, *resolved.parents)
+    ):
+        raise ValueError("use an existing private directory outside Git")
+    return resolved
+
+
+def write_reading_copy(path: Path, index) -> int:
+    """Render verified, not-yet-approved candidates without creating a decision ledger."""
+    private_directory(path.parent)
+    rows = [
+        _record(index.by_id[key], preview)
+        for key, preview in index.context_previews.items() if preview["status"] == "review_candidate"
+    ]
+    rows.sort(key=lambda row: (not row["story"].get("recovered_gaps"), row["match_numbers"], row["story_id"]))
+    with path.open("x", encoding="utf-8", newline="\n") as handle:
+        handle.write(_collection(rows, approved=False))
+    return len(rows)
+
+
 class ContextApprovals:
     """Bind approvals to the reviewed content, not just a reusable story ID."""
 
     def __init__(self, directory: Path, inputs: list[Path]):
-        self.directory = directory.resolve()
-        if not self.directory.is_dir() or any(
-            (p / ".git").is_file() or (p / ".git" / "HEAD").is_file()
-            for p in (self.directory, *self.directory.parents)
-        ):
-            raise ValueError("use an existing private approval directory outside Git")
+        self.directory = private_directory(directory)
         self.ledger = self.directory / "context-decisions.jsonl"
         if self.ledger in (path.resolve() for path in inputs):
             raise ValueError("invalid approval ledger path")
@@ -130,12 +183,17 @@ class ContextApprovals:
             for row in rows:
                 capture = row["recovered_capture"]
                 gaps = sum(item["paragraph_count"] for item in row["saved_omissions"])
+                restored = sum(g["paragraphs"] for g in row["story"].get("recovered_gaps", []))
+                gap_note = (
+                    f"- Same capture: {restored} omitted paragraphs recovered." if restored
+                    else f"- Separate contiguous excerpt; the saved version omitted {gaps} paragraphs."
+                )
                 lines.extend([
                     "## Matches " + ", ".join(map(str, row["match_numbers"])), "",
                     f"- Source: {capture['url']}",
                     f"- Original capture: {row['primary_capture']['warc_date']}",
                     f"- Recovered capture: {capture['warc_date']} ({capture['crawl_id']})",
-                    *([f"- Separate contiguous excerpt; the saved version omitted {gaps} paragraphs."] if gaps else []),
+                    *([gap_note] if gaps or restored else []),
                     f"- Archive: {row['archive']['kind']} | {row['archive']['filename']}",
                     f"- Source text SHA-256: {row['story']['source_text_sha256']}",
                     "", story_markdown(row["story"]), "",
@@ -147,4 +205,7 @@ class ContextApprovals:
                 for row in rows:
                     handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
             (folder / "recovered.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+            for number, row in enumerate(rows, 1):
+                (folder / f"story-{number:04d}.txt").write_bytes(row["story"]["text"].encode())
+            (folder / "collection.md").write_text(_collection(rows, approved=True), encoding="utf-8", newline="\n")
             return {"exported": len(rows), "folder": folder.name}

@@ -77,6 +77,15 @@ Source changes detected during export stop publication. Keep writers stopped.
 
 ## Prepare Without Transferring
 
+Run the [read-only drift comparison](README.md#check-for-drift) from the code
+checkout with the trusted review ZIP and validation commit. Include each
+private review folder with `-ReviewDirectory` and, when available, the trusted
+`-SnapshotReceipt`. Inspect `attention` for a stale ZIP, local code edits,
+checkpoint differences and outstanding review material. Counts do not
+authenticate approvals. The comparison never copies private reports or
+decisions. Keep them outside Git and reconcile them separately before
+switching workstations. A matching local receipt is not a live store check.
+
 When the original store is disconnected, an idle source can be checked on its
 own. Stop all writers and use the maintained script in a separate checkout:
 
