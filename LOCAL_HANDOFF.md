@@ -90,7 +90,13 @@ with the local path to a trusted Python 3.10+ executable. The current
 the path before running and stop if it is missing. Older snapshot receivers
 may not support this option; keep the original receiver with its snapshot.
 
-This checks the portable inventory and SQLite in read-only mode. It stops on an
+The maintained PowerShell launchers wait for Python's report before
+returning. A blank report is not confirmation. For `prepare`, require both
+exit code zero and `ready: true`. A blocked preparation returns exit code 1
+and a `blocker` in the JSON report. If an applied operation returned no
+report, inspect the store and destination before retrying.
+
+`source-check` reads the portable inventory and SQLite. It stops on an
 active lease, a pending SQLite journal, or changes during the inventory check.
 It does not read the store, scan credentials, issue a receipt, or
 authorize transfer. Reconnect the original store and run `prepare` below for

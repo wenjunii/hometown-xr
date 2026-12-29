@@ -30,10 +30,10 @@ elseif (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
 }
 $Arguments = @("-I", "-B", (Join-Path $PSScriptRoot "codex_project.py"))
 if ($Apply) { $Arguments += "--apply" }
-$Report = & $Python @Prefix @Arguments
+$Report = & $Python @Prefix @Arguments | Out-String
 $Code = $LASTEXITCODE
-if ($null -eq $Code -or ($Code -eq 0 -and -not $Report)) {
+if ($null -eq $Code -or ($Code -eq 0 -and [string]::IsNullOrWhiteSpace($Report))) {
     throw "No Codex settings report received. Run scripts/codex_project.py directly with Python 3.11+."
 }
-$Report
+if ($Report) { $Report.TrimEnd() }
 exit $Code

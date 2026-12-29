@@ -570,6 +570,27 @@ def test_powershell_import_enforces_expected_hash(published, tmp_path):
     assert not target.exists()
 
 
+def test_powershell_blocked_prepare_preserves_report_and_exit_code(project, published, tmp_path):
+    import shutil
+
+    powershell = shutil.which("pwsh")
+    if not powershell:
+        pytest.skip("PowerShell is not installed")
+    missing = tmp_path / "disconnected"
+    receipt = tmp_path / "not-issued.json"
+    script = Path(transfer.__file__).parent / "scripts/transfer.ps1"
+    run = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-File", str(script),
+         "-PythonExecutable", sys.executable, "-Action", "prepare", "-Source", str(project),
+         "-Store", str(missing), "-SnapshotReceipt", str(receipt)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 1, run.stderr
+    report = json.loads(run.stdout)
+    assert not report["ready"] and "unavailable" in report["blocker"]
+    assert not missing.exists() and not receipt.exists()
+
+
 def test_powershell_prepare_and_import_use_private_receipt(project, published, tmp_path):
     import shutil
     import subprocess

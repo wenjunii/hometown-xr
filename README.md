@@ -79,7 +79,12 @@ Reconnect the original store and run the full check before transferring:
 $Source = 'C:\Projects\hometown-3080'
 $Store = 'E:\HometownXR-store'
 $SnapshotReceipt = 'C:\Private\hometown-snapshot.json'
-.\scripts\transfer.ps1 -Action prepare -Source $Source -Store $Store -SnapshotReceipt $SnapshotReceipt
+$Report = .\scripts\transfer.ps1 -Action prepare -Source $Source -Store $Store -SnapshotReceipt $SnapshotReceipt
+$Code = $LASTEXITCODE
+if (-not $Report) { throw 'No preparation report. Stop before transferring.' }
+$Plan = ($Report | Out-String) | ConvertFrom-Json -ErrorAction Stop
+if ($Code -ne 0 -or $Plan.ready -ne $true) { throw "Transfer blocked: $($Plan.blocker)" }
+$Plan
 ```
 
 This checks portable source files and SQLite, then verifies the current
@@ -102,15 +107,19 @@ $SnapshotReceipt = 'C:\Private\hometown-snapshot.json'
 # After confirming the preview and approving the restore, repeat with the same receipt and -Apply.
 ```
 
+If output is missing after `-Apply`, inspect the store and destination before
+retrying. A missing report does not prove the operation made no changes.
+
 The receipt pins the store, snapshot, precision, file count, and snapshot
 archive SHA-256. An older handoff can still use `-ExpectedSha256` with
 `snapshot.sha256` instead. Keep a combined code-only update and its ZIP hash
 separate from the private data receipt; one code archive can include multiple
 merged updates, but it is not a research snapshot.
 
-Adjust `$Store` for the original drive's letter on the 5090. Keep its existing
-validated runtime at `430a82aa`; data restore and code review do not approve
-runtime replacement. Do not run legacy setup from the restored data snapshot
+Adjust `$Store` for the original drive's letter on the 5090. Preserve the
+existing `430a82aa` checkout and evidence as history. Do not reinstall that
+retired runtime. Data restore and code review do not approve runtime
+replacement. Do not run legacy setup from the restored data snapshot
 or use [draft #66](https://github.com/wenjunii/hometown-xr/pull/66) as an update
 to the validated environment. See the [handoff guide](LOCAL_HANDOFF.md#prepare-without-transferring)
 for readiness and ownership checks.
@@ -151,8 +160,14 @@ from the ZIP you are checking.
 $Commit = '<full commit from the trusted record>'
 $TrustedHash = '<64 hexadecimal SHA-256 digits from the trusted record>'
 $Zip = 'C:\Private\hometown-review-only.zip'
-.\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
-if ($LASTEXITCODE -ne 0) { throw 'Review ZIP verification failed.' }
+$Report = .\scripts\review-kit.ps1 -Action verify -Commit $Commit -Archive $Zip -ExpectedSha256 $TrustedHash
+if ($LASTEXITCODE -ne 0 -or -not $Report) { throw 'Review ZIP verification failed.' }
+$Result = ($Report | Out-String) | ConvertFrom-Json -ErrorAction Stop
+if ($Result.verified -ne $true -or $Result.review_only -ne $true -or
+    $Result.commit -ne $Commit -or $Result.sha256 -ne $TrustedHash) {
+    throw 'Unexpected review report. Do not extract.'
+}
+$Result
 ```
 
 If automatic Python selection stalls or finds the wrong installation, add
@@ -163,9 +178,16 @@ entirely, run the same check directly with the two trusted Python files:
 
 ```powershell
 $Python = 'C:\Python311\python.exe'  # Replace with the local interpreter path.
-& $Python -B -s -E .\review_kit.py --action verify --commit $Commit --archive $Zip --expected-sha256 $TrustedHash
-if ($LASTEXITCODE -ne 0) { throw 'Review ZIP verification failed.' }
+$Report = & $Python -B -s -E .\review_kit.py --action verify --commit $Commit `
+    --archive $Zip --expected-sha256 $TrustedHash | Out-String
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($Report)) { throw 'Review ZIP verification failed.' }
+$Report
 ```
+
+Keep `| Out-String` on the direct Python command. On Windows this makes
+PowerShell wait for the report before checking the exit code. Check the
+same fields as above. Use one cumulative ZIP for updates already verified
+as ancestors. A later GitHub push does not change a prepared ZIP or its hash.
 
 Verification uses Python without Git or network access. It compares the
 checksum and recorded commit, checks the code-only paths and member CRCs,
@@ -244,6 +266,8 @@ reviewed merge. Keep the pending runtime candidate unmerged until its validation
 gates pass. A standalone README-only change can use a separate maintenance PR,
 without deploying that candidate.
 
+Require a successful exit and a `Credential scan passed` report for the
+staged files before committing.
 The credential-check script uses the checkout's existing virtual environment,
 or installed Python 3.10+ when no environment exists. A code-only checkout does
 not need GPU setup or dependency installation just to run this check. The scan
